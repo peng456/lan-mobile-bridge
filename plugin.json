@@ -4,7 +4,12 @@
   "version": "0.2.0",
   "description": "Intranet mobile web console for viewing Antigravity Desktop conversations, transcripts, artifacts, and sending follow-up messages via Sidecar.",
   "logo": "assets/logo.svg",
-  "author": "zhanglipeng",
+  "author": {
+    "name": "peng456",
+    "url": "https://github.com/peng456"
+  },
+  "homepage": "https://github.com/peng456/lan-mobile-bridge",
+  "repository": "https://github.com/peng456/lan-mobile-bridge",
   "suggestedPrompts": [
     "查看局域网手机端控制台的访问地址和当前认证方式",
     "检查 LAN Mobile Bridge Sidecar 运行状态",
