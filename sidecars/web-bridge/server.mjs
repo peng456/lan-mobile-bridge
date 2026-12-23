@@ -21,6 +21,7 @@ import {
 import { renderAuthHtml, renderAuxPaneHtml, renderMobileHtml } from "./ui.mjs";
 import {
   detectGitRootFromPaths,
+  fetchUsageInfo,
   getCachedModels,
   getGitDiffSummary,
   listAvailableSkills,
@@ -194,11 +195,15 @@ function extractCreatedId(stdout) {
   return m ? m[0] : "";
 }
 
-async function createConversationFallback({ prompt, model }) {
+async function createConversationFallback({ prompt, model, projectId }) {
   const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS || "";
   const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN || "";
   if (!lsAddr || !csrf) return { ok: false, error: "未处于 Desktop 环境且 agentapi 不可用" };
-  const body = { prompt: [{ text: prompt }], ...(model ? { model } : {}) };
+  const body = {
+    prompt: [{ text: prompt }],
+    ...(model ? { model } : {}),
+    ...(projectId ? { projectId } : {}),
+  };
   const resp = await fetch(`http://${lsAddr}/product.v1.ConversationService/CreateConversation`, {
     method: "POST",
     headers: {
@@ -380,6 +385,13 @@ async function main() {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/api/usage") {
+      const force = url.searchParams.get("force") === "1";
+      const out = await fetchUsageInfo({ force });
+      sendJson(res, 200, out);
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/api/skills") {
       const skills = await listAvailableSkills();
       sendJson(res, 200, { ok: true, skills });
@@ -476,6 +488,7 @@ async function main() {
         totalMessages: detail.totalMessages,
         stats: detail.stats,
         referencedPaths: detail.referencedPaths,
+        subagents: detail.subagents,
         suggestedRoot,
         artifacts,
       });
@@ -588,9 +601,17 @@ async function main() {
         const body = await readRequestPayload(req);
         const prompt = String(body?.prompt || "").trim();
         const model = String(body?.model || "").trim();
+        const projectId = String(body?.projectId || "").trim();
         if (!prompt) {
           sendJson(res, 400, { ok: false, error: "任务内容不能为空" });
           return;
+        }
+        if (projectId) {
+          const fb = await createConversationFallback({ prompt, model, projectId });
+          if (fb.ok) {
+            sendJson(res, 200, { ok: true, conversationId: fb.conversationId });
+            return;
+          }
         }
         const args = ["new-conversation"];
         if (model) args.push(`--model=${model}`);
@@ -600,7 +621,7 @@ async function main() {
           sendJson(res, 200, { ok: true, conversationId: extractCreatedId(resApi.stdout) });
           return;
         }
-        const fb = await createConversationFallback({ prompt, model });
+        const fb = await createConversationFallback({ prompt, model, projectId });
         if (!fb.ok) {
           sendJson(res, 502, { ok: false, error: `${resApi.error}; ${fb.error}` });
           return;

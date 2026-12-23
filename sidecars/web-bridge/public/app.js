@@ -2,6 +2,7 @@ let conversations = [];
 let activeId = null;
 let activeConvMeta = null;
 let activeStats = {};
+let activeSubagents = [];
 let serverInfo = {};
 let artifacts = [];
 let workspaceRoots = [];
@@ -56,8 +57,14 @@ function autoResize(el) {
 function toggleSidebar(forceClose) {
   const sb = document.getElementById("sidebar");
   if (forceClose === true) sb.classList.add("collapsed");
-  else if (forceClose === false) sb.classList.remove("collapsed");
-  else sb.classList.toggle("collapsed");
+  else if (forceClose === false) {
+    sb.classList.remove("collapsed");
+    if (window.innerWidth <= 1024) toggleAux(false);
+  } else {
+    const opening = sb.classList.contains("collapsed");
+    sb.classList.toggle("collapsed");
+    if (opening && window.innerWidth <= 1024) toggleAux(false);
+  }
 }
 
 function toggleSearch() {
@@ -69,8 +76,14 @@ function toggleSearch() {
 function toggleAux(forceState) {
   const pane = document.getElementById("auxPane");
   if (forceState === false) pane.classList.add("hidden");
-  else if (forceState === true) pane.classList.remove("hidden");
-  else pane.classList.toggle("hidden");
+  else if (forceState === true) {
+    pane.classList.remove("hidden");
+    if (window.innerWidth <= 820) toggleSidebar(true);
+  } else {
+    const opening = pane.classList.contains("hidden");
+    pane.classList.toggle("hidden");
+    if (opening && window.innerWidth <= 820) toggleSidebar(true);
+  }
   if (!pane.classList.contains("hidden")) renderAux();
 }
 
@@ -572,6 +585,7 @@ function startNewView() {
   activeId = null;
   activeConvMeta = null;
   activeStats = {};
+  activeSubagents = [];
   olderMessages = [];
   latestMessages = [];
   hasMoreMessages = false;
@@ -732,6 +746,9 @@ function renderTurns(messages) {
     }
   }
   flushTools();
+  if (activeConvMeta?.runState === "RUN_STATE_RUNNING") {
+    blocks.push('<div class="thinking-live"><span class="pulse-dot"></span><span>Antigravity is thinking and executing steps...</span></div>');
+  }
   chatCol.innerHTML = blocks.join("");
 }
 
@@ -826,16 +843,43 @@ async function renderAux() {
       const filesHtml = (res.files || []).length
         ? res.files.map((f) => `<div class="kv-row"><span class="kv-k">${escapeHtml(f.status)}</span><span class="kv-v">${escapeHtml(f.file)}</span></div>`).join("")
         : '<div style="color:var(--muted);margin-bottom:8px">工作区干净，暂无未提交改动。</div>';
-      const diffLines = res.diff
-        ? `<div class="code-lines" style="margin-top:8px">${res.diff.split("\n").map((line) => {
-            const cls = line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-del" : line.startsWith("@@") ? "diff-hunk" : "";
-            return `<div class="diff-line ${cls}">${escapeHtml(line)}</div>`;
-          }).join("")}</div>`
+      const diffCards = (res.diffFiles || []).length
+        ? res.diffFiles.map((df, idx) => {
+            const patchHtml = String(df.patch || "").split("\n").map((line) => {
+              const cls = line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-del" : line.startsWith("@@") ? "diff-hunk" : "";
+              return `<div class="diff-line ${cls}">${escapeHtml(line)}</div>`;
+            }).join("");
+            return `<div class="diff-card${idx === 0 ? " open" : ""}">` +
+              `<button class="diff-card-hdr" onclick="this.parentElement.classList.toggle('open')">` +
+              `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(df.file)}</span>` +
+              `<span class="diff-stat"><span class="add">+${df.added}</span><span class="del">-${df.deleted}</span></span>` +
+              `</button><div class="diff-card-body">${patchHtml}</div></div>`;
+          }).join("")
         : "";
-      el.innerHTML = `<div style="font-size:11.5px;color:var(--muted);margin-bottom:6px">${escapeHtml(res.root)}</div>${filesHtml}${diffLines}`;
+      el.innerHTML = `<div style="font-size:11.5px;color:var(--muted);margin-bottom:6px;word-break:break-all">${escapeHtml(res.root)}</div>${filesHtml}<div style="margin-top:8px">${diffCards}</div>`;
     } catch (e) {
       el.innerHTML = `<div style="color:var(--muted)">${escapeHtml(e.message)}</div>`;
     }
+    return;
+  }
+
+  if (auxTab === "subagents") {
+    if (!activeId) {
+      el.innerHTML = '<div style="color:var(--muted)">选择一个会话后可查看其调用的子代理（Subagents）。</div>';
+      return;
+    }
+    if (!activeSubagents.length) {
+      el.innerHTML = '<div style="color:var(--muted)">当前会话暂无 Subagent 调用记录。</div>';
+      return;
+    }
+    el.innerHTML = activeSubagents.map((s) =>
+      `<div class="sub-card">` +
+      `<div class="sub-top"><span>${escapeHtml(s.role)}</span><span class="status-pill${s.status === "running" ? " running" : ""}">${escapeHtml(s.status)}</span></div>` +
+      `<div class="sub-meta"><span>${escapeHtml(s.type || "subagent")}</span><span>${s.steps} steps</span></div>` +
+      `<div style="display:flex;gap:6px;margin-top:4px">` +
+      `<button class="btn-sm" onclick="inspectSubagent('${escapeHtml(s.id)}','${escapeHtml(s.role)}')">查看日志</button>` +
+      `</div></div>`
+    ).join("") + '<div id="subagentLogBox"></div>';
     return;
   }
 
@@ -861,7 +905,7 @@ async function renderAux() {
 
   if (auxTab === "details") {
     const c = activeConvMeta || {};
-    el.innerHTML = [
+    const statsHtml = [
       ["Conversation ID", c.id || activeId || "-"],
       ["Run State", c.runState || "-"],
       ["Project ID", c.projectId || "-"],
@@ -871,6 +915,41 @@ async function renderAux() {
       ["Transcript Steps", String(activeStats.totalEntries || 0)],
       ["Total Turns", String(totalMessagesCount || 0)],
     ].map(([k, v]) => `<div class="kv-row"><span class="kv-k">${escapeHtml(k)}</span><span class="kv-v">${escapeHtml(v)}</span></div>`).join("");
+    el.innerHTML = statsHtml + '<div class="usage-card" id="usageBox"><div style="color:var(--muted)">正在加载配额余量...</div></div>';
+    api("/api/usage").then((u) => {
+      const box = document.getElementById("usageBox");
+      if (!box || auxTab !== "details") return;
+      if (!u.items?.length) {
+        box.innerHTML = '<div style="color:var(--muted)">暂无配额数据 <button class="btn-sm" style="margin-top:6px" onclick="refreshUsageNow()">刷新配额</button></div>';
+        return;
+      }
+      box.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-weight:600"><span>模型配额余量</span><button class="icon-btn xs" onclick="refreshUsageNow()" title="刷新配额">↻</button></div>` +
+        u.items.map((it) => {
+          const pct = parseInt(it.remaining, 10) || 0;
+          return `<div class="usage-row"><div class="usage-lbl"><span>${escapeHtml(it.group)} · ${escapeHtml(it.metric.replace(" Limit Remaining", ""))}</span><strong>${escapeHtml(it.remaining)}</strong></div>` +
+            `<div class="usage-bar"><div class="usage-fill" style="width:${pct}%"></div></div></div>`;
+        }).join("");
+    }).catch(() => {});
+  }
+}
+
+async function refreshUsageNow() {
+  await api("/api/usage?force=1").catch(() => ({}));
+  if (auxTab === "details") renderAux();
+}
+
+async function inspectSubagent(subId, role) {
+  const box = document.getElementById("subagentLogBox");
+  if (!box) return;
+  box.innerHTML = '<div style="color:var(--muted)">加载 Subagent 记录...</div>';
+  try {
+    const res = await api(`/api/conversations/${encodeURIComponent(subId)}?limit=20`);
+    const msgs = res.messages || [];
+    box.innerHTML = `<div class="artifact-preview"><div style="font-weight:600;margin-bottom:6px">${escapeHtml(role)}</div>` +
+      msgs.map((m) => `<div style="margin-bottom:8px;border-bottom:1px solid var(--line);padding-bottom:6px"><strong>${escapeHtml(m.role)}</strong><div class="md">${renderMarkdown(m.text || (m.tools || []).join(", "))}</div></div>`).join("") +
+      `</div>`;
+  } catch (e) {
+    box.innerHTML = `<div style="color:var(--muted)">${escapeHtml(e.message)}</div>`;
   }
 }
 
@@ -880,6 +959,14 @@ async function previewArtifact(name) {
   const url = `/api/conversations/${encodeURIComponent(activeId)}/artifacts/${encodeURIComponent(name)}`;
   if (/\.(png|jpe?g|webp|svg|gif)$/i.test(name)) {
     viewer.innerHTML = `<div class="artifact-preview"><img src="${url}" alt="${escapeHtml(name)}"/></div>`;
+    return;
+  }
+  if (/\.(mp3|wav|m4a)$/i.test(name)) {
+    viewer.innerHTML = `<div class="artifact-preview"><audio controls style="width:100%" src="${url}"></audio></div>`;
+    return;
+  }
+  if (/\.(mp4|webm)$/i.test(name)) {
+    viewer.innerHTML = `<div class="artifact-preview"><video controls style="width:100%;border-radius:8px" src="${url}"></video></div>`;
     return;
   }
   const res = await fetch(url);
@@ -913,6 +1000,7 @@ async function loadConversation(id, scrollBottom, fromSse = false) {
   const msgs = data.messages || [];
   activeConvMeta = conv;
   activeStats = data.stats || {};
+  activeSubagents = data.subagents || [];
   artifacts = data.artifacts || [];
   totalMessagesCount = data.totalMessages || msgs.length;
 
@@ -943,6 +1031,7 @@ async function loadConversation(id, scrollBottom, fromSse = false) {
   const last = msgs[msgs.length - 1];
   const sig = [
     id,
+    conv.runState || "",
     msgs.length,
     totalMessagesCount,
     last?.stepIndex || 0,
@@ -951,6 +1040,7 @@ async function loadConversation(id, scrollBottom, fromSse = false) {
     last?.pending ? 1 : 0,
     Object.keys(last?.answers || {}).length,
     last?.pendingTools?.length || 0,
+    activeSubagents.length,
     artifacts.length,
   ].join(":");
 
@@ -1014,12 +1104,20 @@ function onPromptInput(el) {
     const q = atMatch[1];
     taTimer = setTimeout(async () => {
       const root = document.getElementById("rootSelect").value || workspaceRoots[0]?.path || "";
-      if (!root) return;
-      const res = await api(`/api/workspace/files?root=${encodeURIComponent(root)}&q=${encodeURIComponent(q)}`).catch(() => ({ files: [] }));
-      if (!res.files.length) { box.classList.remove("open"); return; }
-      box.innerHTML = res.files.slice(0, 12).map((f) =>
-        `<button class="ta-item" onclick="insertToken('@','${escapeHtml(f.path)}')"><span>${escapeHtml(f.name)}</span><span class="ta-sub">${escapeHtml(f.rel)}</span></button>`
-      ).join("");
+      const res = root
+        ? await api(`/api/workspace/files?root=${encodeURIComponent(root)}&q=${encodeURIComponent(q)}`).catch(() => ({ files: [] }))
+        : { files: [] };
+      const fileItems = (res.files || []).slice(0, 8).map((f) =>
+        `<button class="ta-item" onclick="insertToken('@','${escapeHtml(f.path)}')"><span>📄 ${escapeHtml(f.name)}</span><span class="ta-sub">${escapeHtml(f.rel)}</span></button>`
+      );
+      const ql = q.toLowerCase();
+      const convItems = conversations
+        .filter((c) => !ql || (c.title + " " + c.summary).toLowerCase().includes(ql))
+        .slice(0, 4)
+        .map((c) => `<button class="ta-item" onclick="insertToken('@','${escapeHtml(c.id)}')"><span>💬 ${escapeHtml(c.title || c.summary || c.id)}</span><span class="ta-sub">conversation</span></button>`);
+      const all = [...fileItems, ...convItems];
+      if (!all.length) { box.classList.remove("open"); return; }
+      box.innerHTML = all.join("");
       box.classList.add("open");
     }, 120);
   } else if (slMatch) {
@@ -1098,6 +1196,67 @@ function removeAttachment(i) {
   renderAttachments();
 }
 
+async function onComposerPaste(e) {
+  const items = e.clipboardData?.items;
+  if (!items || !activeId) return;
+  const imgFiles = [];
+  for (const item of items) {
+    if (item.type && item.type.startsWith("image/")) {
+      const file = item.getAsFile();
+      if (file) imgFiles.push(file);
+    }
+  }
+  if (imgFiles.length) {
+    e.preventDefault();
+    await onPickImages(imgFiles);
+  }
+}
+
+let voiceRec = null;
+function initVoiceButton() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const btn = document.getElementById("voiceBtn");
+  if (SR && btn) btn.style.display = "inline-flex";
+}
+
+function toggleVoiceInput() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const btn = document.getElementById("voiceBtn");
+  if (!SR) { toast("当前浏览器不支持语音输入"); return; }
+  if (voiceRec) {
+    voiceRec.stop();
+    return;
+  }
+  voiceRec = new SR();
+  voiceRec.lang = "zh-CN";
+  voiceRec.interimResults = false;
+  btn?.classList.add("voice-active");
+  voiceRec.onresult = (ev) => {
+    const text = ev.results?.[0]?.[0]?.transcript || "";
+    if (text) {
+      const el = document.getElementById("promptInput");
+      el.value = (el.value ? el.value + " " : "") + text;
+      autoResize(el);
+    }
+  };
+  voiceRec.onerror = () => toast("语音识别失败或未授权麦克风");
+  voiceRec.onend = () => {
+    voiceRec = null;
+    btn?.classList.remove("voice-active");
+  };
+  voiceRec.start();
+}
+
+function setupViewportResize() {
+  const vv = window.visualViewport;
+  const shell = document.querySelector(".shell");
+  if (!vv || !shell) return;
+  const sync = () => {
+    shell.style.height = `${vv.height}px`;
+    if (isNearBottom()) scrollToBottom(false);
+  };
+  vv.addEventListener("resize", sync);
+}
 function onRootChanged() {
   if (auxTab === "changes") renderAux();
 }
@@ -1281,6 +1440,8 @@ async function refreshAll() {
 
 applyInitialTheme();
 setupTouchGestures();
+setupViewportResize();
+initVoiceButton();
 if (window.innerWidth <= 820) toggleSidebar(true);
 (async () => {
   await bootstrapSelectors();
@@ -1290,5 +1451,9 @@ if (window.innerWidth <= 820) toggleSidebar(true);
   } else if (!conversations.length) {
     startNewView();
   }
-  setInterval(refreshAll, 5000);
+  setInterval(() => {
+    const intervalActive = activeConvMeta?.runState === "RUN_STATE_RUNNING";
+    if (intervalActive || !eventSource) refreshAll();
+  }, 2000);
+  setInterval(refreshAll, 6000);
 })();

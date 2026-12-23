@@ -43,9 +43,50 @@ const DEFAULT_MODELS = [
 
 let cachedModels = [...DEFAULT_MODELS];
 let modelRefreshStarted = false;
+let cachedUsage = { items: [], updatedAt: "" };
+let usagePending = false;
 
 export function getCachedModels() {
   return cachedModels;
+}
+
+export function parseAgyUsageOutput(stdout) {
+  const items = [];
+  for (const line of String(stdout || "").split("\n")) {
+    const clean = line.replace(/\r/g, "").trim();
+    if (!clean) continue;
+    const parts = clean.split("\t").map((s) => s.trim());
+    if (parts.length >= 3 && /%$/.test(parts[2])) {
+      items.push({
+        group: parts[0],
+        metric: parts[1],
+        remaining: parts[2],
+        resetAt: parts[3] || "",
+      });
+    }
+  }
+  return items;
+}
+
+export function fetchUsageInfo({ force = false } = {}) {
+  const fresh = cachedUsage.updatedAt && (Date.now() - Date.parse(cachedUsage.updatedAt) < 10 * 60_000);
+  if (!force && fresh && cachedUsage.items.length) {
+    return Promise.resolve({ ok: true, ...cachedUsage });
+  }
+  if (usagePending) return Promise.resolve({ ok: true, ...cachedUsage, refreshing: true });
+  usagePending = true;
+  return new Promise((resolveDone) => {
+    execFile(resolveAgyBin(), ["usage"], { timeout: 20_000, maxBuffer: 256 * 1024 }, (err, stdout) => {
+      usagePending = false;
+      if (err || !stdout) {
+        resolveDone({ ok: false, error: "暂无法读取配额", ...cachedUsage });
+        return;
+      }
+      const items = parseAgyUsageOutput(stdout);
+      cachedUsage = { items, updatedAt: new Date().toISOString() };
+      resolveDone({ ok: true, ...cachedUsage });
+    });
+  });
 }
 
 export function parseAgyModelsOutput(stdout) {
@@ -245,6 +286,33 @@ export function searchWorkspaceFiles(rootPath, query = "", { limit = 30 } = {}) 
   return out;
 }
 
+export function parsePerFileDiff(diffText) {
+  const sections = [];
+  const raw = String(diffText || "");
+  if (!raw.trim()) return sections;
+  const parts = raw.split(/^diff --git /m).filter(Boolean);
+  for (const part of parts) {
+    const lines = part.split("\n");
+    const first = lines[0] || "";
+    const m = /a\/(.+?)\s+b\/(.+)$/.exec(first);
+    const file = m ? m[2] : first;
+    let added = 0;
+    let deleted = 0;
+    for (let i = 1; i < lines.length; i++) {
+      const l = lines[i];
+      if (l.startsWith("+") && !l.startsWith("+++")) added++;
+      else if (l.startsWith("-") && !l.startsWith("---")) deleted++;
+    }
+    sections.push({
+      file,
+      added,
+      deleted,
+      patch: lines.slice(1).join("\n").slice(0, 20_000),
+    });
+  }
+  return sections;
+}
+
 export function getGitDiffSummary(rootPath) {
   let resolved;
   try {
@@ -267,11 +335,13 @@ export function getGitDiffSummary(rootPath) {
           .filter(Boolean)
           .map((line) => ({ status: line.slice(0, 2).trim() || "M", file: line.slice(3).trim() }));
         const diffText = diffErr ? "" : String(diffOut || "");
+        const trimmedDiff = diffText.length > 64_000 ? `${diffText.slice(0, 64_000)}\n...(diff truncated)` : diffText;
         resolveDone({
           ok: true,
           root: resolved,
           files,
-          diff: diffText.length > 64_000 ? `${diffText.slice(0, 64_000)}\n...(diff truncated)` : diffText,
+          diffFiles: parsePerFileDiff(trimmedDiff),
+          diff: trimmedDiff,
         });
       });
     });

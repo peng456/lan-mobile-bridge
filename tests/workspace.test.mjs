@@ -3,7 +3,24 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { parseAgyModelsOutput, readSafeWorkspaceFile, saveUploadedImage } from "../sidecars/web-bridge/workspace.mjs";
+import { parseAgyModelsOutput, parseAgyUsageOutput, parsePerFileDiff, readSafeWorkspaceFile, saveUploadedImage } from "../sidecars/web-bridge/workspace.mjs";
+
+test("parseAgyUsageOutput parses tab-separated usage metrics", () => {
+  const sample = "Gemini Models\tWeekly Limit Remaining\t56%\t2026-12-28T12:01:41Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n";
+  assert.deepEqual(parseAgyUsageOutput(sample), [
+    { group: "Gemini Models", metric: "Weekly Limit Remaining", remaining: "56%", resetAt: "2026-12-28T12:01:41Z" },
+    { group: "Claude and GPT models", metric: "Five Hour Limit Remaining", remaining: "100%", resetAt: "" },
+  ]);
+});
+
+test("parsePerFileDiff splits unified diff into per-file sections with counts", () => {
+  const diff = "diff --git a/foo.js b/foo.js\n--- a/foo.js\n+++ b/foo.js\n@@ -1 +1,2 @@\n-old\n+new\n+more\n";
+  const parsed = parsePerFileDiff(diff);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].file, "foo.js");
+  assert.equal(parsed[0].added, 2);
+  assert.equal(parsed[0].deleted, 1);
+});
 
 test("parseAgyModelsOutput parses both tab-separated and space-separated model lines", () => {
   const sample = "Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\nclaude-sonnet-5-5-high  Claude Sonnet 5.5 (High)\n";

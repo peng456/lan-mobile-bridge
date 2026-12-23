@@ -74,7 +74,14 @@ function summarizeToolCall(tc) {
   if (name === "search_web") return { name, label: `Searched web: ${String(arg("query") || "").slice(0, 56)}` };
   if (name === "search_marketplace") return { name, label: "Searched marketplace" };
   if (name === "call_mcp_tool") return { name, label: `MCP ${arg("ServerName") || ""}/${arg("ToolName") || ""}` };
-  if (name === "invoke_subagent") return { name, label: `Subagent: ${arg("Role") || arg("TypeName") || "agent"}` };
+  if (name === "invoke_subagent") {
+    return {
+      name,
+      label: `Subagent: ${arg("Role") || arg("TypeName") || "agent"}`,
+      subagentRole: String(arg("Role") || ""),
+      subagentType: String(arg("TypeName") || ""),
+    };
+  }
   if (name === "manage_task") return { name, label: `Task ${arg("Action") || ""}` };
   if (name === "update_focus") return { name, label: `Focus: ${String(arg("focus") || "").slice(0, 50)}` };
   if (name === "update_steps") return { name, label: "Updated progress checklist" };
@@ -162,6 +169,7 @@ export function readTranscriptDetail(conversationId, { limit = 50, beforeStep = 
 
   const items = [];
   const referencedPaths = new Set();
+  const subagents = [];
   let inputTokens = 0;
   let outputTokens = 0;
   let lastModel = "";
@@ -233,11 +241,37 @@ export function readTranscriptDetail(conversationId, { limit = 50, beforeStep = 
         const base = summarizeToolCall(tc);
         const gen = genericOutputs[idx];
         const truncated = Array.isArray(gen?.truncated_fields) && gen.truncated_fields.includes("content");
+        const outText = gen ? cleanGenericOutput(gen.content) : "";
+        if (base.name === "invoke_subagent" && outText) {
+          const cidMatch = /"conversationId"\s*:\s*"([0-9a-f-]{36})"/i.exec(outText);
+          if (cidMatch) {
+            const subId = cidMatch[1];
+            const subLog = getTranscriptLogPath(subId);
+            let subStatus = existsSync(subLog) ? "active" : "unknown";
+            let subSteps = 0;
+            if (existsSync(subLog)) {
+              try {
+                const subLines = readFileSync(subLog, "utf8").trim().split("\n").filter(Boolean);
+                subSteps = subLines.length;
+                const lastLine = JSON.parse(subLines[subLines.length - 1] || "{}");
+                subStatus = lastLine?.status === "DONE" ? "done" : "running";
+              } catch { /* ignore */ }
+            }
+            subagents.push({
+              id: subId,
+              role: base.subagentRole || base.subagentType || "Subagent",
+              type: base.subagentType || "",
+              stepIndex,
+              status: subStatus,
+              steps: subSteps,
+            });
+          }
+        }
         return {
           ...base,
           status: gen?.status || "PENDING",
           exitCode: typeof gen?.exit_code === "number" ? gen.exit_code : null,
-          output: gen ? cleanGenericOutput(gen.content) : "",
+          output: outText,
           genericStep: typeof gen?.step_index === "number" ? gen.step_index : null,
           hasFullOutput: truncated,
         };
@@ -280,6 +314,7 @@ export function readTranscriptDetail(conversationId, { limit = 50, beforeStep = 
     totalMessages: items.length,
     stats: { totalEntries: entries.length, inputTokens, outputTokens, lastModel },
     referencedPaths: Array.from(referencedPaths),
+    subagents,
   };
 }
 
@@ -321,6 +356,11 @@ function readSafeFile(baseDir, rawName) {
     ".webp": "image/webp",
     ".gif": "image/gif",
     ".svg": "image/svg+xml",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
     ".md": "text/markdown; charset=utf-8",
     ".json": "application/json; charset=utf-8",
     ".txt": "text/plain; charset=utf-8",

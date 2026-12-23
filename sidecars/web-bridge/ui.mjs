@@ -137,7 +137,7 @@ export function renderMobileHtml() {
               <select class="ctx-select" id="rootSelect" onchange="onRootChanged()" title="切换工作区根目录"></select>
             </div>
             <div class="attach-strip" id="attachStrip"></div>
-            <textarea id="promptInput" rows="1" placeholder="Ask anything, @ to mention files, / for actions" oninput="onPromptInput(this)" onkeydown="onComposerKey(event)"></textarea>
+            <textarea id="promptInput" rows="1" placeholder="Ask anything, @ to mention files/chats, / for actions" oninput="onPromptInput(this)" onkeydown="onComposerKey(event)" onpaste="onComposerPaste(event)"></textarea>
             <div class="composer-bar">
               <div class="composer-left">
                 <input type="file" id="imgPicker" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none" onchange="onPickImages(this.files)" />
@@ -148,6 +148,9 @@ export function renderMobileHtml() {
               </div>
               <div class="composer-right">
                 <span class="mode-tag" id="modeTag">Sidecar</span>
+                <button class="icon-btn" id="voiceBtn" title="语音输入" onclick="toggleVoiceInput()" style="display:none">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5"/></svg>
+                </button>
                 <button class="send-circle" id="sendBtn" onclick="submitMessage()" title="发送">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
                 </button>
@@ -161,6 +164,7 @@ export function renderMobileHtml() {
         <div class="aux-tabs">
           <button class="aux-tab active" data-tab="artifacts" onclick="setAuxTab('artifacts')">Artifacts</button>
           <button class="aux-tab" data-tab="changes" onclick="setAuxTab('changes')">Changes</button>
+          <button class="aux-tab" data-tab="subagents" onclick="setAuxTab('subagents')">Agents</button>
           <button class="aux-tab" data-tab="file" onclick="setAuxTab('file')">File</button>
           <button class="aux-tab" data-tab="details" onclick="setAuxTab('details')">Details</button>
           <button class="icon-btn xs" onclick="toggleAux(false)" style="margin-left:auto">✕</button>

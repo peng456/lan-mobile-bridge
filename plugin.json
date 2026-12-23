@@ -1,7 +1,7 @@
 {
   "name": "lan-mobile-bridge",
   "displayName": "LAN Mobile Bridge",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Intranet mobile web console for viewing Antigravity Desktop conversations, transcripts, artifacts, and sending follow-up messages via Sidecar.",
   "logo": "assets/logo.svg",
   "author": {
