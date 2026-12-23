@@ -56,16 +56,30 @@ function summarizeToolCall(tc) {
   if (name === "run_command") {
     const sum = String(arg("toolSummary") || "").trim();
     const cmd = String(arg("CommandLine") || "").trim().replace(/\s+/g, " ");
-    return { name, label: sum ? `Ran: ${sum}` : `Ran ${cmd.slice(0, 56)}${cmd.length > 56 ? "…" : ""}` };
+    return {
+      name,
+      label: sum ? `Ran: ${sum}` : `Ran ${cmd.slice(0, 56)}${cmd.length > 56 ? "…" : ""}`,
+      detail: cmd,
+    };
   }
   if (name === "search_web") return { name, label: `Searched web: ${String(arg("query") || "").slice(0, 56)}` };
-  if (name === "search_marketplace") return { name, label: `Searched marketplace` };
+  if (name === "search_marketplace") return { name, label: "Searched marketplace" };
   if (name === "call_mcp_tool") return { name, label: `MCP ${arg("ServerName") || ""}/${arg("ToolName") || ""}` };
   if (name === "invoke_subagent") return { name, label: `Subagent: ${arg("Role") || arg("TypeName") || "agent"}` };
   if (name === "manage_task") return { name, label: `Task ${arg("Action") || ""}` };
   if (name === "update_focus") return { name, label: `Focus: ${String(arg("focus") || "").slice(0, 50)}` };
   if (name === "update_steps") return { name, label: "Updated progress checklist" };
+  if (name === "ask_question") return { name, label: "Asked user a question" };
   return { name, label: name };
+}
+
+function parseQuestionAnswers(rawContent) {
+  const answers = {};
+  for (const line of String(rawContent || "").split("\n")) {
+    const m = /^A(\d+):\s*(.+)$/.exec(line.trim());
+    if (m) answers[Number(m[1]) - 1] = m[2].trim();
+  }
+  return answers;
 }
 
 /** Read and parse a conversation's transcript.jsonl into structured turns. */
@@ -82,15 +96,19 @@ export function readTranscriptMessages(conversationId, { limit = 160 } = {}) {
   if (!existsSync(logPath)) return [];
 
   const raw = readFileSync(logPath, "utf8");
-  const items = [];
+  const entries = [];
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
-    let entry;
     try {
-      entry = JSON.parse(line);
+      entries.push(JSON.parse(line));
     } catch {
-      continue;
+      /* skip malformed line */
     }
+  }
+
+  const items = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
     const type = entry?.type;
     const source = entry?.source;
     const createdAt = entry?.created_at || "";
@@ -107,10 +125,55 @@ export function readTranscriptMessages(conversationId, { limit = 160 } = {}) {
 
     if (type === "PLANNER_RESPONSE" && source === "MODEL") {
       const content = typeof entry.content === "string" ? entry.content.trim() : "";
-      const toolDetails = Array.isArray(entry.tool_calls)
-        ? entry.tool_calls.map(summarizeToolCall).filter((t) => t.name)
-        : [];
+      const rawCalls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+
+      // Emit interactive question/selection cards separately from collapsed tool steps.
+      const askCall = rawCalls.find((tc) => tc?.name === "ask_question");
+      if (askCall) {
+        const parsedQuestions = unquoteArg(askCall?.args?.questions);
+        const questions = Array.isArray(parsedQuestions) ? parsedQuestions : [];
+        let answers = {};
+        let answered = false;
+        for (let j = i + 1; j < entries.length && j <= i + 4; j++) {
+          if (entries[j]?.type === "GENERIC") {
+            const parsedAns = parseQuestionAnswers(entries[j]?.content);
+            if (Object.keys(parsedAns).length > 0) {
+              answers = parsedAns;
+              answered = entries[j]?.status === "DONE";
+              break;
+            }
+          } else if (entries[j]?.type === "PLANNER_RESPONSE" || entries[j]?.type === "USER_INPUT") {
+            break;
+          }
+        }
+        if (questions.length > 0) {
+          items.push({
+            role: "question",
+            stepIndex,
+            createdAt,
+            questions,
+            answers,
+            pending: !answered,
+          });
+        }
+      }
+
+      const otherCalls = rawCalls.filter((tc) => tc?.name !== "ask_question");
+      const toolDetails = otherCalls.map(summarizeToolCall).filter((t) => t.name);
       const toolCalls = toolDetails.map((t) => t.name);
+
+      // Check if trailing tool calls are still running / awaiting review (no matching DONE GENERIC yet).
+      let pendingTools = [];
+      if (otherCalls.length > 0 && i >= entries.length - otherCalls.length - 2) {
+        let completedGenerics = 0;
+        for (let j = i + 1; j < entries.length; j++) {
+          if (entries[j]?.type === "GENERIC" && entries[j]?.status === "DONE") completedGenerics++;
+        }
+        if (completedGenerics < otherCalls.length) {
+          pendingTools = toolDetails.slice(completedGenerics);
+        }
+      }
+
       if (content || toolCalls.length > 0) {
         items.push({
           role: "assistant",
@@ -120,6 +183,7 @@ export function readTranscriptMessages(conversationId, { limit = 160 } = {}) {
           text: content,
           tools: toolCalls,
           toolDetails,
+          pendingTools,
         });
       }
     }

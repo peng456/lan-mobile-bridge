@@ -222,6 +222,32 @@ export function renderMobileHtml() {
   .step-item { display: flex; align-items: baseline; gap: 8px; font-size: 12px; line-height: 1.4; }
   .step-idx { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); min-width: 26px; }
 
+  /* Question & Review Selection Cards */
+  .q-card {
+    border: 1px solid var(--line-strong); border-radius: 12px; background: var(--shell-bg);
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .q-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
+  .q-badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--surface-sub); border: 1px solid var(--line); }
+  .q-badge.pending { color: var(--warn); border-color: rgba(245,158,11,.4); }
+  .q-badge.done { color: var(--ok); border-color: rgba(16,185,129,.35); }
+  .q-title { font-size: 13.5px; font-weight: 600; color: var(--fg); line-height: 1.45; }
+  .q-opts { display: flex; flex-direction: column; gap: 6px; }
+  .q-opt {
+    display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+    padding: 8px 11px; border-radius: 9px; border: 1px solid var(--line);
+    background: var(--canvas-bg); font-size: 13px; color: var(--fg-2);
+  }
+  .q-opt:hover { border-color: var(--line-strong); }
+  .q-opt.selected { border-color: var(--accent); background: rgba(37,99,235,0.08); color: var(--fg); font-weight: 550; }
+  .q-dot { width: 14px; height: 14px; border-radius: 999px; border: 1.5px solid var(--line-strong); display: inline-flex; align-items: center; justify-content: center; font-size: 10px; flex-shrink: 0; }
+  .q-opt.selected .q-dot { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .pending-card {
+    border: 1px solid rgba(245,158,11,.4); border-radius: 11px; background: rgba(245,158,11,.06);
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 5px; font-size: 12.5px;
+  }
+  .pending-card pre { margin: 4px 0 0; padding: 6px 8px; border-radius: 7px; background: var(--pre-bg); border: 1px solid var(--line); overflow-x: auto; font-size: 11.5px; }
+
   /* Antigravity Markdown Typography & Tables */
   .md { word-break: break-word; }
   .md > *:first-child { margin-top: 0; }
@@ -858,15 +884,58 @@ function renderTurns(messages) {
       blocks.push('<div class="turn-user">' + imgsHtml + txtHtml + '</div>');
       continue;
     }
+    if (m.role === "question") {
+      flushTools();
+      const badge = m.pending
+        ? '<span class="q-badge pending">待选择</span>'
+        : '<span class="q-badge done">已确认</span>';
+      const qsHtml = (m.questions || []).map((q, qi) => {
+        const chosen = String((m.answers || {})[qi] || "");
+        const optsHtml = (q.options || []).map((opt) => {
+          const isSel = chosen && (chosen === opt || chosen.includes(opt));
+          return '<button class="q-opt' + (isSel ? " selected" : "") + '" onclick="pickQuestionOption(\\'' + escapeHtml(opt).replace(/\'/g, "&#39;") + '\\')">' +
+            '<span class="q-dot">' + (isSel ? "✓" : "") + '</span>' +
+            '<span>' + escapeHtml(opt) + '</span>' +
+            '</button>';
+        }).join("");
+        const otherAns = chosen && !(q.options || []).some((opt) => chosen === opt || chosen.includes(opt))
+          ? '<div class="q-opt selected"><span class="q-dot">✓</span><span>' + escapeHtml(chosen) + '</span></div>'
+          : "";
+        return '<div><div class="q-title">' + escapeHtml(q.question || "") + '</div></div><div class="q-opts">' + optsHtml + otherAns + '</div>';
+      }).join("");
+      blocks.push(
+        '<div class="q-card">' +
+        '<div class="q-head"><span>审核 / 交互选择</span>' + badge + '</div>' +
+        qsHtml +
+        '</div>'
+      );
+      continue;
+    }
+    if (m.pendingTools && m.pendingTools.length) {
+      flushTools();
+      const itemsHtml = m.pendingTools.map((pt) =>
+        '<div><strong>⏳ ' + escapeHtml(pt.label || pt.name) + '</strong>' +
+        (pt.detail ? '<pre>' + escapeHtml(pt.detail) + '</pre>' : '') +
+        '</div>'
+      ).join("");
+      blocks.push('<div class="pending-card">' + itemsHtml + '</div>');
+    }
     if (!m.text && m.tools?.length) {
       pendingTools.push(m);
       continue;
     }
     flushTools();
-    blocks.push('<div class="turn-assistant"><div class="md">' + renderMarkdown(m.text) + '</div></div>');
+    if (m.text) {
+      blocks.push('<div class="turn-assistant"><div class="md">' + renderMarkdown(m.text) + '</div></div>');
+    }
   }
   flushTools();
   chatCol.innerHTML = blocks.join("");
+}
+
+function pickQuestionOption(opt) {
+  fillPrompt(opt);
+  toast("已填入选择，按发送即可回复");
 }
 
 function toggleGroup(btn) {
@@ -928,7 +997,7 @@ async function loadConversation(id, scrollBottom) {
   document.getElementById("modeTag").textContent = serverInfo.agentApiAvailable ? "Sidecar --as-user" : "Read-only / New";
 
   const last = msgs[msgs.length - 1];
-  const sig = id + ":" + msgs.length + ":" + (last?.stepIndex || 0) + ":" + (last?.text?.length || 0);
+  const sig = id + ":" + msgs.length + ":" + (last?.stepIndex || 0) + ":" + (last?.text?.length || 0) + ":" + (last?.pending ? 1 : 0) + ":" + Object.keys(last?.answers || {}).length + ":" + (last?.pendingTools?.length || 0);
   if (sig !== lastRenderSig) {
     lastRenderSig = sig;
     renderTurns(msgs);
