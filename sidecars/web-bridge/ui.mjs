@@ -137,7 +137,7 @@ export function renderMobileHtml() {
               <select class="ctx-select" id="rootSelect" onchange="onRootChanged()" title="切换工作区根目录"></select>
             </div>
             <div class="attach-strip" id="attachStrip"></div>
-            <textarea id="promptInput" rows="1" placeholder="Ask anything, @ to mention files/chats, / for actions" oninput="onPromptInput(this)" onkeydown="onComposerKey(event)" onpaste="onComposerPaste(event)"></textarea>
+            <textarea id="promptInput" rows="1" placeholder="Ask anything, @ mention, / actions" oninput="onPromptInput(this)" onkeydown="onComposerKey(event)" onpaste="onComposerPaste(event)"></textarea>
             <div class="composer-bar">
               <div class="composer-left">
                 <input type="file" id="imgPicker" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none" onchange="onPickImages(this.files)" />
