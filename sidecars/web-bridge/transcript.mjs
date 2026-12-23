@@ -50,9 +50,18 @@ function summarizeToolCall(tc) {
   const rawArgs = tc?.args || {};
   const arg = (k) => unquoteArg(rawArgs[k]);
 
-  if (name === "read_file") return { name, label: `Read ${basename(String(arg("Path") || "file"))}` };
-  if (name === "write_file") return { name, label: `Created ${basename(String(arg("Path") || "file"))}` };
-  if (name === "edit_file") return { name, label: `Edited ${basename(String(arg("Path") || "file"))}` };
+  if (name === "read_file") {
+    const p = String(arg("Path") || "");
+    return { name, label: `Read ${basename(p || "file")}`, detail: p };
+  }
+  if (name === "write_file") {
+    const p = String(arg("Path") || "");
+    return { name, label: `Created ${basename(p || "file")}`, detail: p };
+  }
+  if (name === "edit_file") {
+    const p = String(arg("Path") || "");
+    return { name, label: `Edited ${basename(p || "file")}`, detail: p };
+  }
   if (name === "run_command") {
     const sum = String(arg("toolSummary") || "").trim();
     const cmd = String(arg("CommandLine") || "").trim().replace(/\s+/g, " ");
@@ -82,18 +91,25 @@ function parseQuestionAnswers(rawContent) {
   return answers;
 }
 
-/** Read and parse a conversation's transcript.jsonl into structured turns. */
-export function readTranscriptMessages(conversationId, { limit = 160 } = {}) {
-  if (!isValidConversationId(conversationId)) return [];
-  const logPath = join(
-    getAppDataDir(),
-    "brain",
-    conversationId.trim(),
-    ".system_generated",
-    "logs",
-    "transcript.jsonl",
-  );
-  if (!existsSync(logPath)) return [];
+function cleanGenericOutput(raw) {
+  const text = String(raw || "")
+    .replace(/^Created At:.*\n?/gm, "")
+    .replace(/^Completed At:.*\n?/gm, "")
+    .trim();
+  return text.length > 4500 ? `${text.slice(0, 4500)}\n…(truncated)` : text;
+}
+
+export function getTranscriptLogPath(conversationId) {
+  if (!isValidConversationId(conversationId)) return "";
+  return join(getAppDataDir(), "brain", conversationId.trim(), ".system_generated", "logs", "transcript.jsonl");
+}
+
+/** Read and parse a conversation's transcript.jsonl into rich structured turns + stats. */
+export function readTranscriptDetail(conversationId, { limit = 180 } = {}) {
+  const logPath = getTranscriptLogPath(conversationId);
+  if (!logPath || !existsSync(logPath)) {
+    return { messages: [], stats: { totalEntries: 0, inputTokens: 0, outputTokens: 0, lastModel: "" }, referencedPaths: [] };
+  }
 
   const raw = readFileSync(logPath, "utf8");
   const entries = [];
@@ -107,6 +123,11 @@ export function readTranscriptMessages(conversationId, { limit = 160 } = {}) {
   }
 
   const items = [];
+  const referencedPaths = new Set();
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let lastModel = "";
+
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
     const type = entry?.type;
@@ -124,10 +145,19 @@ export function readTranscriptMessages(conversationId, { limit = 160 } = {}) {
     }
 
     if (type === "PLANNER_RESPONSE" && source === "MODEL") {
+      if (typeof entry.input_tokens === "number") inputTokens = entry.input_tokens;
+      if (typeof entry.output_tokens === "number") outputTokens += entry.output_tokens;
+      if (entry.model) lastModel = entry.model;
+
+      const thinking = typeof entry.thinking === "string" ? entry.thinking.trim() : "";
       const content = typeof entry.content === "string" ? entry.content.trim() : "";
       const rawCalls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
 
-      // Emit interactive question/selection cards separately from collapsed tool steps.
+      for (const tc of rawCalls) {
+        const p = unquoteArg(tc?.args?.Path);
+        if (typeof p === "string" && p.startsWith("/")) referencedPaths.add(p);
+      }
+
       const askCall = rawCalls.find((tc) => tc?.name === "ask_question");
       if (askCall) {
         const parsedQuestions = unquoteArg(askCall?.args?.questions);
@@ -147,39 +177,48 @@ export function readTranscriptMessages(conversationId, { limit = 160 } = {}) {
           }
         }
         if (questions.length > 0) {
-          items.push({
-            role: "question",
-            stepIndex,
-            createdAt,
-            questions,
-            answers,
-            pending: !answered,
-          });
+          items.push({ role: "question", stepIndex, createdAt, questions, answers, pending: !answered });
         }
       }
 
       const otherCalls = rawCalls.filter((tc) => tc?.name !== "ask_question");
-      const toolDetails = otherCalls.map(summarizeToolCall).filter((t) => t.name);
-      const toolCalls = toolDetails.map((t) => t.name);
-
-      // Check if trailing tool calls are still running / awaiting review (no matching DONE GENERIC yet).
-      let pendingTools = [];
-      if (otherCalls.length > 0 && i >= entries.length - otherCalls.length - 2) {
-        let completedGenerics = 0;
-        for (let j = i + 1; j < entries.length; j++) {
-          if (entries[j]?.type === "GENERIC" && entries[j]?.status === "DONE") completedGenerics++;
-        }
-        if (completedGenerics < otherCalls.length) {
-          pendingTools = toolDetails.slice(completedGenerics);
+      // Collect matching GENERIC outputs immediately following this PLANNER_RESPONSE
+      const genericOutputs = [];
+      for (let j = i + 1; j < entries.length; j++) {
+        if (entries[j]?.type === "GENERIC") {
+          genericOutputs.push(entries[j]);
+        } else if (entries[j]?.type === "PLANNER_RESPONSE" || entries[j]?.type === "USER_INPUT") {
+          break;
         }
       }
 
-      if (content || toolCalls.length > 0) {
+      const toolDetails = otherCalls.map((tc, idx) => {
+        const base = summarizeToolCall(tc);
+        const gen = genericOutputs[idx];
+        return {
+          ...base,
+          status: gen?.status || "PENDING",
+          exitCode: typeof gen?.exit_code === "number" ? gen.exit_code : null,
+          output: gen ? cleanGenericOutput(gen.content) : "",
+        };
+      }).filter((t) => t.name);
+
+      const toolCalls = toolDetails.map((t) => t.name);
+      let pendingTools = [];
+      if (otherCalls.length > 0 && i >= entries.length - otherCalls.length - 3) {
+        const doneCount = genericOutputs.filter((g) => g.status === "DONE").length;
+        if (doneCount < otherCalls.length) {
+          pendingTools = toolDetails.slice(doneCount);
+        }
+      }
+
+      if (content || thinking || toolCalls.length > 0) {
         items.push({
           role: "assistant",
           stepIndex,
           createdAt,
           model: entry.model || "",
+          thinking,
           text: content,
           tools: toolCalls,
           toolDetails,
@@ -188,7 +227,16 @@ export function readTranscriptMessages(conversationId, { limit = 160 } = {}) {
       }
     }
   }
-  return items.slice(-limit);
+
+  return {
+    messages: items.slice(-limit),
+    stats: { totalEntries: entries.length, inputTokens, outputTokens, lastModel },
+    referencedPaths: Array.from(referencedPaths),
+  };
+}
+
+export function readTranscriptMessages(conversationId, opts = {}) {
+  return readTranscriptDetail(conversationId, opts).messages;
 }
 
 /** List top-level artifact files in a conversation's brain directory. */
@@ -234,33 +282,26 @@ function readSafeFile(baseDir, rawName) {
     ".json": "application/json; charset=utf-8",
     ".txt": "text/plain; charset=utf-8",
   };
-  return {
-    name: safeName,
-    mime: mimeMap[ext] || "application/octet-stream",
-    data: readFileSync(full),
-  };
+  return { name: safeName, mime: mimeMap[ext] || "application/octet-stream", data: readFileSync(full) };
 }
 
-/** Read a single top-level artifact safely (no directory traversal). */
 export function readConversationArtifact(conversationId, rawName) {
   if (!isValidConversationId(conversationId)) return null;
   return readSafeFile(join(getAppDataDir(), "brain", conversationId.trim()), rawName);
 }
 
-/** Read a user-uploaded image safely from .user_uploaded/. */
 export function readUploadedImage(conversationId, rawName) {
   if (!isValidConversationId(conversationId)) return null;
   return readSafeFile(join(getAppDataDir(), "brain", conversationId.trim(), ".user_uploaded"), rawName);
 }
 
-/** Scan local brain/ directory as fallback metadata when ConversationService is unavailable. */
-export function scanLocalBrainConversations({ limit = 40 } = {}) {
+export function scanLocalBrainConversations({ limit = 60 } = {}) {
   const brainDir = join(getAppDataDir(), "brain");
   if (!existsSync(brainDir)) return [];
   const list = [];
   for (const id of readdirSync(brainDir)) {
     if (!isValidConversationId(id)) continue;
-    const logPath = join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
+    const logPath = getTranscriptLogPath(id);
     if (!existsSync(logPath)) continue;
     try {
       const st = statSync(logPath);
@@ -272,6 +313,9 @@ export function scanLocalBrainConversations({ limit = 40 } = {}) {
         summary: firstUser?.text?.slice(0, 80) || id,
         runState: "RUN_STATE_UNKNOWN",
         updateTime: st.mtime.toISOString(),
+        pinned: false,
+        starred: false,
+        archived: false,
       });
     } catch {
       /* ignore broken directory */
@@ -280,43 +324,66 @@ export function scanLocalBrainConversations({ limit = 40 } = {}) {
   return list.sort((a, b) => b.updateTime.localeCompare(a.updateTime)).slice(0, limit);
 }
 
-/** Call ConversationService when LS env vars are available; fall back to local brain scan. */
-export async function fetchConversations({ limit = 40 } = {}) {
-  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS || "";
-  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN || "";
-  const localMap = new Map(scanLocalBrainConversations({ limit: 100 }).map((c) => [c.id, c]));
+function lsConfig() {
+  return {
+    addr: process.env.ANTIGRAVITY_LS_ADDRESS || "",
+    csrf: process.env.ANTIGRAVITY_CSRF_TOKEN || "",
+  };
+}
 
-  if (lsAddr && csrf) {
-    try {
-      const resp = await fetch(`http://${lsAddr}/product.v1.ConversationService/ListConversations`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Connect-Protocol-Version": "1",
-          "x-antigravity-csrf-token": csrf,
-        },
-        body: JSON.stringify({ pageSize: limit, includeArchived: false }),
-        signal: AbortSignal.timeout(3000),
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        const items = Array.isArray(data?.conversations) ? data.conversations : [];
-        return items.map((c) => {
-          const id = c.id || "";
-          const local = localMap.get(id);
-          return {
-            id,
-            title: c?.annotations?.title || "",
-            summary: c?.state?.summary || local?.summary || id,
-            runState: c?.state?.runState || "RUN_STATE_IDLE",
-            updateTime: c?.state?.updateTime || local?.updateTime || "",
-            projectId: c?.metadata?.projectId || "",
-          };
-        });
-      }
-    } catch {
-      /* fall back to local brain scan */
-    }
+async function callConversationService(method, payload) {
+  const { addr, csrf } = lsConfig();
+  if (!addr || !csrf) return { ok: false, error: "未连接桌面端 LanguageServer" };
+  try {
+    const resp = await fetch(`http://${addr}/product.v1.ConversationService/${method}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrf,
+      },
+      body: JSON.stringify(payload || {}),
+      signal: AbortSignal.timeout(5000),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) return { ok: false, error: data?.message || `HTTP ${resp.status}` };
+    return { ok: true, data };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+export async function fetchConversations({ limit = 60, includeArchived = false } = {}) {
+  const localMap = new Map(scanLocalBrainConversations({ limit: 120 }).map((c) => [c.id, c]));
+  const res = await callConversationService("ListConversations", { pageSize: limit, includeArchived });
+  if (res.ok) {
+    const items = Array.isArray(res.data?.conversations) ? res.data.conversations : [];
+    return items.map((c) => {
+      const id = c.id || "";
+      const local = localMap.get(id);
+      return {
+        id,
+        title: c?.annotations?.title || "",
+        pinned: Boolean(c?.annotations?.pinned),
+        starred: Boolean(c?.annotations?.starred),
+        archived: Boolean(c?.annotations?.archived),
+        summary: c?.state?.summary || local?.summary || id,
+        runState: c?.state?.runState || "RUN_STATE_IDLE",
+        updateTime: c?.state?.updateTime || local?.updateTime || "",
+        createTime: c?.metadata?.createTime || "",
+        projectId: c?.metadata?.projectId || "",
+      };
+    });
   }
   return Array.from(localMap.values()).slice(0, limit);
+}
+
+export async function updateConversationAnnotations(conversationId, annotations) {
+  if (!isValidConversationId(conversationId)) return { ok: false, error: "无效的会话 ID" };
+  return callConversationService("UpdateConversation", { conversationId, annotations });
+}
+
+export async function deleteConversationById(conversationId) {
+  if (!isValidConversationId(conversationId)) return { ok: false, error: "无效的会话 ID" };
+  return callConversationService("DeleteConversation", { conversationId });
 }

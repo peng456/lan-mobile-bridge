@@ -1,0 +1,256 @@
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, extname, join, resolve } from "node:path";
+import { getAppDataDir, isValidConversationId } from "./transcript.mjs";
+
+const BLOCKED_BASENAMES = new Set([
+  "auth.json",
+  ".lan-token",
+  "config.json",
+  ".env",
+  "id_rsa",
+  "id_ed25519",
+  "antigravity-oauth-token-unified",
+]);
+
+const DEFAULT_MODELS = [
+  { id: "gemini-4-hydrogen-high", label: "Gemini Hydrogen (High)" },
+  { id: "gemini-4-carbon-high", label: "Gemini Carbon (High)" },
+  { id: "gemini-4-neon-high", label: "Gemini Neon (High)" },
+  { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+  { id: "flash", label: "flash (Fast)" },
+  { id: "pro", label: "pro (Reasoning)" },
+  { id: "flash_lite", label: "flash_lite" },
+];
+
+let cachedModels = [...DEFAULT_MODELS];
+let modelRefreshStarted = false;
+
+export function getCachedModels() {
+  return cachedModels;
+}
+
+export function refreshModelsInBackground() {
+  if (modelRefreshStarted) return;
+  modelRefreshStarted = true;
+  execFile("agy", ["models"], { timeout: 15_000, maxBuffer: 512 * 1024 }, (err, stdout) => {
+    if (err || !stdout) return;
+    const parsed = [];
+    for (const line of String(stdout).split("\n")) {
+      const clean = line.replace(/\r/g, "").trim();
+      const m = /^([a-z0-9._-]+)\s{2,}(.+)$/i.exec(clean);
+      if (m) parsed.push({ id: m[1].trim(), label: m[2].trim() });
+    }
+    if (parsed.length >= 3) {
+      cachedModels = [...parsed, { id: "flash", label: "flash (Alias)" }, { id: "pro", label: "pro (Alias)" }, { id: "flash_lite", label: "flash_lite (Alias)" }];
+    }
+  });
+}
+
+/** Discover known workspace directories from ~/.gemini/projects.json + scratch/plugins. */
+export function listWorkspaceRoots() {
+  const roots = [];
+  const seen = new Set();
+  const add = (dir, label) => {
+    if (!dir) return;
+    try {
+      const real = realpathSync(dir);
+      if (seen.has(real) || !statSync(real).isDirectory()) return;
+      seen.add(real);
+      roots.push({ path: real, label: label || basename(real) });
+    } catch {
+      /* ignore missing dir */
+    }
+  };
+
+  try {
+    const pfile = join(homedir(), ".gemini", "projects.json");
+    if (existsSync(pfile)) {
+      const raw = JSON.parse(readFileSync(pfile, "utf8"));
+      for (const [p, name] of Object.entries(raw?.projects || {})) {
+        if (p !== "/" && p !== "/private/tmp" && p !== homedir()) {
+          add(p, String(name || basename(p)));
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+
+  add(join(getAppDataDir(), "scratch"), "antigravity-scratch");
+  add(join(homedir(), ".gemini", "config", "plugins"), "plugins");
+  add(join(getAppDataDir(), "brain"), "brain-artifacts");
+  return roots;
+}
+
+function isSensitivePath(resolved) {
+  const base = basename(resolved).toLowerCase();
+  if (BLOCKED_BASENAMES.has(base)) return true;
+  if (/\.(pem|key|p12)$/i.test(base)) return true;
+  if (resolved.includes("/.ssh/") || resolved.includes("/.gnupg/")) return true;
+  if (resolved === join(homedir(), ".gemini", "config", "config.json")) return true;
+  return false;
+}
+
+function isWithinAllowedRoots(resolved) {
+  const allowedPrefixes = [
+    ...listWorkspaceRoots().map((r) => r.path),
+    join(getAppDataDir(), "brain"),
+    join(homedir(), ".gemini", "config", "plugins"),
+    join(homedir(), ".gemini", "antigravity", "builtin", "skills"),
+  ];
+  return allowedPrefixes.some((p) => {
+    try {
+      const rp = realpathSync(p);
+      return resolved === rp || resolved.startsWith(`${rp}/`);
+    } catch {
+      return false;
+    }
+  });
+}
+
+export function readSafeWorkspaceFile(rawPath) {
+  const clean = String(rawPath || "").replace(/^file:\/\//i, "").split("#")[0].trim();
+  if (!clean || !clean.startsWith("/")) return { ok: false, error: "仅支持绝对路径文件预览" };
+  let resolved;
+  try {
+    resolved = realpathSync(resolve(clean));
+  } catch {
+    return { ok: false, error: "文件不存在" };
+  }
+  if (isSensitivePath(resolved) || !isWithinAllowedRoots(resolved)) {
+    return { ok: false, error: "该路径不在允许的工作区预览范围内" };
+  }
+  const st = statSync(resolved);
+  if (!st.isFile()) return { ok: false, error: "目标不是文件" };
+  if (st.size > 512 * 1024) return { ok: false, error: "文件超过 512KB，暂不预览" };
+
+  return {
+    ok: true,
+    path: resolved,
+    name: basename(resolved),
+    size: st.size,
+    content: readFileSync(resolved, "utf8"),
+  };
+}
+
+export function searchWorkspaceFiles(rootPath, query = "", { limit = 30 } = {}) {
+  let resolved;
+  try {
+    resolved = realpathSync(resolve(String(rootPath || "")));
+  } catch {
+    return [];
+  }
+  if (!isWithinAllowedRoots(resolved)) return [];
+  const q = String(query || "").trim().toLowerCase();
+  const out = [];
+  const skip = new Set(["node_modules", ".git", ".next", "dist", "build", ".venv", "__pycache__"]);
+
+  const walk = (dir, depth) => {
+    if (depth > 4 || out.length >= limit) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (out.length >= limit) break;
+      if (ent.name.startsWith(".") && ent.name !== ".gitignore") continue;
+      if (skip.has(ent.name)) continue;
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (ent.isFile() && !isSensitivePath(full)) {
+        const rel = full.slice(resolved.length + 1);
+        if (!q || rel.toLowerCase().includes(q)) {
+          out.push({ name: ent.name, rel, path: full });
+        }
+      }
+    }
+  };
+  walk(resolved, 0);
+  return out;
+}
+
+export function getGitDiffSummary(rootPath) {
+  let resolved;
+  try {
+    resolved = realpathSync(resolve(String(rootPath || "")));
+  } catch {
+    return Promise.resolve({ ok: false, error: "工作区目录不存在" });
+  }
+  if (!isWithinAllowedRoots(resolved)) {
+    return Promise.resolve({ ok: false, error: "目录不在允许的工作区范围内" });
+  }
+  return new Promise((resolveDone) => {
+    execFile("git", ["status", "--porcelain"], { cwd: resolved, timeout: 4000 }, (err, statusOut) => {
+      if (err) {
+        resolveDone({ ok: false, error: "该目录不是 Git 仓库" });
+        return;
+      }
+      execFile("git", ["diff", "HEAD"], { cwd: resolved, timeout: 5000, maxBuffer: 512 * 1024 }, (diffErr, diffOut) => {
+        const files = String(statusOut || "")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => ({ status: line.slice(0, 2).trim() || "M", file: line.slice(3).trim() }));
+        const diffText = diffErr ? "" : String(diffOut || "");
+        resolveDone({
+          ok: true,
+          root: resolved,
+          files,
+          diff: diffText.length > 64_000 ? `${diffText.slice(0, 64_000)}\n...(diff truncated)` : diffText,
+        });
+      });
+    });
+  });
+}
+
+export async function listAvailableSkills() {
+  const addr = process.env.ANTIGRAVITY_LS_ADDRESS || "";
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN || "";
+  if (addr && csrf) {
+    try {
+      const resp = await fetch(`http://${addr}/exa.language_server_pb.LanguageServerService/GetAllPlugins`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-codeium-csrf-token": csrf },
+        body: "{}",
+        signal: AbortSignal.timeout(2500),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const skills = [];
+        for (const p of data?.plugins || []) {
+          if (p.disabled) continue;
+          for (const s of p.skills || []) {
+            if (s?.name) skills.push({ name: s.name, description: s.description || "", plugin: p.name });
+          }
+        }
+        return skills;
+      }
+    } catch {
+      /* fallback below */
+    }
+  }
+  return [];
+}
+
+export function saveUploadedImage(conversationId, { filename = "image.png", dataUrl = "" } = {}) {
+  if (!isValidConversationId(conversationId)) return { ok: false, error: "无效的会话 ID" };
+  const m = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+)$/i.exec(String(dataUrl || "").trim());
+  if (!m) return { ok: false, error: "仅支持 PNG/JPEG/WebP/GIF 图片" };
+
+  const buf = Buffer.from(m[2], "base64");
+  if (buf.length > 8 * 1024 * 1024) return { ok: false, error: "图片不能超过 8MB" };
+
+  const extFromMime = { "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif" };
+  const ext = extFromMime[m[1].toLowerCase()] || extname(filename) || ".png";
+  const safeName = `mobile_${Date.now()}_${randomBytes(3).toString("hex")}${ext}`;
+  const dir = join(getAppDataDir(), "brain", conversationId.trim(), ".user_uploaded");
+  mkdirSync(dir, { recursive: true });
+  const full = join(dir, safeName);
+  writeFileSync(full, buf);
+  return { ok: true, name: safeName, path: full };
+}

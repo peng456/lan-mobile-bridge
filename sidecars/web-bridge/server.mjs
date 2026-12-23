@@ -1,22 +1,36 @@
 import { execFile } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync, watch } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, networkInterfaces } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAuthStore, tokensEqual, VALID_MODES } from "./auth.mjs";
 import {
+  deleteConversationById,
   fetchConversations,
+  getTranscriptLogPath,
   isValidConversationId,
   listConversationArtifacts,
   readConversationArtifact,
-  readTranscriptMessages,
+  readTranscriptDetail,
   readUploadedImage,
+  updateConversationAnnotations,
 } from "./transcript.mjs";
 import { renderAuthHtml, renderAuxPaneHtml, renderMobileHtml } from "./ui.mjs";
+import {
+  getCachedModels,
+  getGitDiffSummary,
+  listAvailableSkills,
+  listWorkspaceRoots,
+  readSafeWorkspaceFile,
+  refreshModelsInBackground,
+  saveUploadedImage,
+  searchWorkspaceFiles,
+} from "./workspace.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = join(__dirname, "public");
 const WRAPPER_AGENTAPI = join(homedir(), ".gemini", "antigravity", "bin", "agentapi");
 
 function parseArgs(argv) {
@@ -77,8 +91,8 @@ function readRawBody(req, maxBytes = 256 * 1024) {
   });
 }
 
-async function readRequestPayload(req) {
-  const raw = (await readRawBody(req)).trim();
+async function readRequestPayload(req, maxBytes = 256 * 1024) {
+  const raw = (await readRawBody(req, maxBytes)).trim();
   const ctype = String(req.headers["content-type"] || "").toLowerCase();
   if (ctype.includes("application/x-www-form-urlencoded")) {
     return Object.fromEntries(new URLSearchParams(raw));
@@ -162,6 +176,13 @@ async function createConversationFallback({ prompt, model }) {
   return { ok: true, conversationId: data?.conversation?.id || "" };
 }
 
+function buildPromptWithImages(content, imagePaths) {
+  if (!Array.isArray(imagePaths) || !imagePaths.length) return content;
+  const refs = imagePaths.filter((p) => typeof p === "string" && p.trim()).map((p) => `- ${p.trim()}`);
+  if (!refs.length) return content;
+  return `${content}\n\n[Attached local image file(s) for inspection via read_file:\n${refs.join("\n")}]`;
+}
+
 async function main() {
   const cfg = parseArgs(process.argv.slice(2));
   const authStore = createAuthStore(__dirname, {
@@ -169,8 +190,8 @@ async function main() {
     codeOverride: cfg.code,
     tokenOverride: cfg.token,
   });
-  const mobileHtml = renderMobileHtml();
   const isSidecar = Boolean(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.ANTIGRAVITY_AGENTAPI_EXE);
+  refreshModelsInBackground();
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
@@ -214,7 +235,7 @@ async function main() {
       return;
     }
 
-    // Authenticate request via mode, cookie, or header
+    // Authenticate request
     let authed = st.mode === "none";
     if (!authed) {
       const cookies = parseCookies(req.headers.cookie);
@@ -245,8 +266,72 @@ async function main() {
       return;
     }
 
+    // Static assets (styles.css, app.js)
+    if (req.method === "GET" && (url.pathname === "/public/styles.css" || url.pathname === "/public/app.js")) {
+      const rel = url.pathname.replace(/^\/public\//, "");
+      const full = join(PUBLIC_DIR, rel);
+      if (!existsSync(full)) {
+        sendJson(res, 404, { ok: false, error: "Asset not found" });
+        return;
+      }
+      const data = readFileSync(full);
+      const mime = extname(rel) === ".css" ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8";
+      res.writeHead(200, { "Content-Type": mime, "Content-Length": data.length, "Cache-Control": "no-store" });
+      res.end(data);
+      return;
+    }
+
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-      sendHtml(res, 200, mobileHtml);
+      sendHtml(res, 200, renderMobileHtml());
+      return;
+    }
+
+    // Real-time Server-Sent Events for transcript updates
+    if (req.method === "GET" && url.pathname === "/api/events") {
+      const convId = url.searchParams.get("conversationId") || "";
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      });
+      res.write("retry: 2000\n\n");
+
+      const logPath = isValidConversationId(convId) ? getTranscriptLogPath(convId) : "";
+      let lastSig = "";
+      const readSig = () => {
+        if (!logPath || !existsSync(logPath)) return "";
+        try {
+          const s = statSync(logPath);
+          return `${s.size}:${s.mtimeMs}`;
+        } catch {
+          return "";
+        }
+      };
+      lastSig = readSig();
+
+      const pushIfChanged = () => {
+        const next = readSig();
+        if (next && next !== lastSig) {
+          lastSig = next;
+          res.write(`event: update\ndata: ${JSON.stringify({ conversationId: convId, sig: next })}\n\n`);
+        }
+      };
+
+      let watcher = null;
+      if (logPath && existsSync(dirname(logPath))) {
+        try {
+          watcher = watch(dirname(logPath), () => pushIfChanged());
+        } catch {
+          /* fallback to interval */
+        }
+      }
+      const timer = setInterval(pushIfChanged, 1500);
+      const ping = setInterval(() => res.write(": ping\n\n"), 15000);
+      req.on("close", () => {
+        clearInterval(timer);
+        clearInterval(ping);
+        watcher?.close();
+      });
       return;
     }
 
@@ -263,6 +348,43 @@ async function main() {
         authCode: cur.code,
         authToken: cur.token,
       });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/models") {
+      sendJson(res, 200, { ok: true, models: getCachedModels() });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/skills") {
+      const skills = await listAvailableSkills();
+      sendJson(res, 200, { ok: true, skills });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/workspace/roots") {
+      sendJson(res, 200, { ok: true, roots: listWorkspaceRoots() });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/workspace/files") {
+      const root = url.searchParams.get("root") || listWorkspaceRoots()[0]?.path || "";
+      const q = url.searchParams.get("q") || "";
+      sendJson(res, 200, { ok: true, root, files: searchWorkspaceFiles(root, q, { limit: 35 }) });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/workspace/file") {
+      const filePath = url.searchParams.get("path") || "";
+      const out = readSafeWorkspaceFile(filePath);
+      sendJson(res, out.ok ? 200 : 400, out);
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/workspace/diff") {
+      const root = url.searchParams.get("root") || listWorkspaceRoots()[0]?.path || "";
+      const out = await getGitDiffSummary(root);
+      sendJson(res, out.ok ? 200 : 400, out);
       return;
     }
 
@@ -300,7 +422,8 @@ async function main() {
     }
 
     if (req.method === "GET" && url.pathname === "/api/conversations") {
-      const conversations = await fetchConversations({ limit: 50 });
+      const includeArchived = url.searchParams.get("includeArchived") === "1";
+      const conversations = await fetchConversations({ limit: 60, includeArchived });
       sendJson(res, 200, { ok: true, conversations });
       return;
     }
@@ -312,11 +435,37 @@ async function main() {
         sendJson(res, 400, { ok: false, error: "无效的会话 ID" });
         return;
       }
-      const list = await fetchConversations({ limit: 80 });
+      const list = await fetchConversations({ limit: 100, includeArchived: true });
       const conversation = list.find((c) => c.id === id) || { id };
-      const messages = readTranscriptMessages(id, { limit: 150 });
+      const detail = readTranscriptDetail(id, { limit: 180 });
       const artifacts = listConversationArtifacts(id);
-      sendJson(res, 200, { ok: true, conversation, messages, artifacts });
+      sendJson(res, 200, {
+        ok: true,
+        conversation,
+        messages: detail.messages,
+        stats: detail.stats,
+        referencedPaths: detail.referencedPaths,
+        artifacts,
+      });
+      return;
+    }
+
+    if ((req.method === "PATCH" || req.method === "POST") && /^\/api\/conversations\/([^/]+)\/annotations$/.test(url.pathname)) {
+      const id = decodeURIComponent(url.pathname.split("/")[3]);
+      try {
+        const body = await readRequestPayload(req);
+        const out = await updateConversationAnnotations(id, body);
+        sendJson(res, out.ok ? 200 : 400, out);
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err.message });
+      }
+      return;
+    }
+
+    if (req.method === "DELETE" && detailMatch) {
+      const id = decodeURIComponent(detailMatch[1]);
+      const out = await deleteConversationById(id);
+      sendJson(res, out.ok ? 200 : 400, out);
       return;
     }
 
@@ -335,6 +484,19 @@ async function main() {
         "Cache-Control": "no-store",
       });
       res.end(file.data);
+      return;
+    }
+
+    const uploadPostMatch = /^\/api\/conversations\/([^/]+)\/uploads$/.exec(url.pathname);
+    if (req.method === "POST" && uploadPostMatch) {
+      const id = decodeURIComponent(uploadPostMatch[1]);
+      try {
+        const body = await readRequestPayload(req, 12 * 1024 * 1024);
+        const out = saveUploadedImage(id, body);
+        sendJson(res, out.ok ? 200 : 400, out);
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err.message });
+      }
       return;
     }
 
@@ -367,13 +529,15 @@ async function main() {
         const body = await readRequestPayload(req);
         const content = String(body?.content || "").trim();
         const model = String(body?.model || "").trim();
-        if (!content) {
+        const images = Array.isArray(body?.images) ? body.images : [];
+        if (!content && !images.length) {
           sendJson(res, 400, { ok: false, error: "消息内容不能为空" });
           return;
         }
+        const finalPrompt = buildPromptWithImages(content || "请查看我上传的图片", images);
         const args = ["send-message", "--as-user"];
         if (model) args.push(`--model=${model}`);
-        args.push(id, content);
+        args.push(id, finalPrompt);
         const resApi = await execAgentApi(args);
         if (!resApi.ok) {
           sendJson(res, 502, { ok: false, error: resApi.error });
