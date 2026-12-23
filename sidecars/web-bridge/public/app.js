@@ -17,6 +17,11 @@ let openThoughts = new Set();
 let lastRenderSig = "";
 let eventSource = null;
 let manageTargetId = null;
+let olderMessages = [];
+let latestMessages = [];
+let hasMoreMessages = false;
+let totalMessagesCount = 0;
+let mermaidSeq = 0;
 
 function applyInitialTheme() {
   const saved = localStorage.getItem("agy_lan_theme");
@@ -27,6 +32,8 @@ function applyInitialTheme() {
 function toggleTheme() {
   const isDark = document.documentElement.classList.toggle("dark");
   localStorage.setItem("agy_lan_theme", isDark ? "dark" : "light");
+  lastRenderSig = "";
+  if (activeId) renderAllCurrentTurns();
 }
 
 function toast(msg) {
@@ -49,6 +56,7 @@ function autoResize(el) {
 function toggleSidebar(forceClose) {
   const sb = document.getElementById("sidebar");
   if (forceClose === true) sb.classList.add("collapsed");
+  else if (forceClose === false) sb.classList.remove("collapsed");
   else sb.classList.toggle("collapsed");
 }
 
@@ -78,7 +86,35 @@ function setAuxTab(tab) {
   renderAux();
 }
 
-/* Lightweight offline syntax highlighter (zero external CDN dependencies) */
+function isNearBottom() {
+  const sc = document.getElementById("chatScroll");
+  if (!sc) return true;
+  return sc.scrollHeight - sc.scrollTop - sc.clientHeight < 140;
+}
+
+function onChatScroll() {
+  const btn = document.getElementById("scrollBottomBtn");
+  if (!btn) return;
+  if (isNearBottom()) {
+    btn.classList.remove("show", "unread");
+    btn.textContent = "↓ 回到底部";
+  } else {
+    btn.classList.add("show");
+  }
+}
+
+function scrollToBottom(smooth = false) {
+  const sc = document.getElementById("chatScroll");
+  const btn = document.getElementById("scrollBottomBtn");
+  if (!sc) return;
+  sc.scrollTo({ top: sc.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+  if (btn) {
+    btn.classList.remove("show", "unread");
+    btn.textContent = "↓ 回到底部";
+  }
+}
+
+/* Offline syntax highlighter */
 function highlightCode(code, lang) {
   const l = String(lang || "").toLowerCase();
   if (l === "diff" || l === "patch") {
@@ -103,6 +139,18 @@ function highlightCode(code, lang) {
   esc = esc.replace(/\b(const|let|var|function|async|await|return|if|else|for|while|switch|case|break|import|from|export|default|class|extends|try|catch|throw|new|def|elif|pass|with|as|True|False|None|true|false|null|undefined)\b/g, '<span class="tok-kw">$1</span>');
   esc = esc.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="tok-num">$1</span>');
   return esc.replace(/\x00TOK(\d+)\x00/g, (_, i) => tokens[Number(i)] || "");
+}
+
+function renderKatexExpr(expr, displayMode) {
+  const clean = String(expr || "").trim();
+  if (typeof window.katex !== "undefined" && typeof window.katex.renderToString === "function") {
+    try {
+      return window.katex.renderToString(clean, { displayMode, throwOnError: false });
+    } catch {
+      /* fallback below */
+    }
+  }
+  return displayMode ? `<div class="math-block">${escapeHtml(clean)}</div>` : `<code>${escapeHtml(clean)}</code>`;
 }
 
 function splitTableCells(line) {
@@ -137,17 +185,67 @@ function parseTableAlign(line) {
   return aligns;
 }
 
+const LIST_LINE_RE = /^(\s*)([-*]|\d+\.)\s+(.*)$/;
+
+function renderNestedList(lines, startIdx, baseIndent, inlineFn) {
+  const firstM = LIST_LINE_RE.exec(lines[startIdx]);
+  const isOl = /\d+\./.test(firstM[2]);
+  const startAttr = isOl ? ` start="${firstM[2].replace(".", "")}"` : "";
+  const tag = isOl ? "ol" : "ul";
+  const items = [];
+  let i = startIdx;
+
+  while (i < lines.length) {
+    const lm = LIST_LINE_RE.exec(lines[i]);
+    if (!lm) break;
+    const indent = lm[1].replace(/\t/g, "  ").length;
+    if (indent < baseIndent) break;
+    if (indent > baseIndent) {
+      const sub = renderNestedList(lines, i, indent, inlineFn);
+      if (items.length) {
+        items[items.length - 1] = items[items.length - 1].replace(/<\/li>$/, `${sub.html}</li>`);
+      } else {
+        items.push(`<li>${sub.html}</li>`);
+      }
+      i = sub.nextIdx;
+      continue;
+    }
+    const itemIsOl = /\d+\./.test(lm[2]);
+    if (itemIsOl !== isOl) break;
+
+    let text = lm[3];
+    i++;
+    while (i < lines.length && lines[i].trim() && !LIST_LINE_RE.test(lines[i]) && !/^(#{1,4}|>|\x00CODE)/.test(lines[i]) && !(lines[i].includes("|") && i + 1 < lines.length && parseTableAlign(lines[i + 1]))) {
+      text += " " + lines[i].trim();
+      i++;
+    }
+    const task = /^\[( |x|X)\]\s+(.*)$/.exec(text);
+    if (task) {
+      const done = task[1].toLowerCase() === "x";
+      items.push(`<li class="task-item"><span class="chk${done ? " done" : ""}">${done ? "✓" : ""}</span><span>${inlineFn(task[2])}</span></li>`);
+    } else {
+      items.push(`<li>${inlineFn(text)}</li>`);
+    }
+  }
+  return { html: `<${tag}${startAttr}>${items.join("")}</${tag}>`, nextIdx: i };
+}
+
 function renderMarkdown(md) {
   const codeBlocks = [];
   let src = String(md || "").replace(/\r\n/g, "\n");
   src = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
     const idx = codeBlocks.length;
     const clean = code.replace(/\n$/, "");
-    codeBlocks.push(
-      `<div class="code-wrap"><div class="code-head"><span>${escapeHtml(lang || "text")}</span>` +
-      `<button class="code-copy" onclick="copyCode(this)">Copy</button></div>` +
-      `<pre><code>${highlightCode(clean, lang)}</code></pre></div>`
-    );
+    if (String(lang || "").toLowerCase() === "mermaid") {
+      const id = `mmd_${++mermaidSeq}`;
+      codeBlocks.push(`<div class="mermaid-box" data-mermaid="${escapeHtml(clean)}" id="${id}"><pre><code>${escapeHtml(clean)}</code></pre></div>`);
+    } else {
+      codeBlocks.push(
+        `<div class="code-wrap"><div class="code-head"><span>${escapeHtml(lang || "text")}</span>` +
+        `<button class="code-copy" onclick="copyCode(this)">Copy</button></div>` +
+        `<pre><code>${highlightCode(clean, lang)}</code></pre></div>`
+      );
+    }
     return `\n\x00CODE${idx}\x00\n`;
   });
 
@@ -158,6 +256,19 @@ function renderMarkdown(md) {
       spans.push(`<code>${escapeHtml(c)}</code>`);
       return `\x00INL${idx}\x00`;
     });
+    // Inline math: \(...\) and $...$ (avoiding escaped \$)
+    s = s.replace(/\\\((.+?)\\\)/g, (_, expr) => {
+      const idx = spans.length;
+      spans.push(renderKatexExpr(expr, false));
+      return `\x00INL${idx}\x00`;
+    });
+    s = s.replace(/(^|[^\\])\$([^\s$][^$\n]*?[^\s$\\]?)\$/g, (_, pre, expr) => {
+      const idx = spans.length;
+      spans.push(renderKatexExpr(expr, false));
+      return `${pre}\x00INL${idx}\x00`;
+    });
+    s = s.replace(/\\\$/g, "$");
+
     s = escapeHtml(s);
     s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, (_, lbl, href) => {
       const idx = spans.length;
@@ -190,16 +301,20 @@ function renderMarkdown(md) {
 
     if (/^\s*(?:[-*_]){3,}\s*$/.test(line)) { out.push("<hr/>"); i++; continue; }
 
-    if (/^\s*\$\$/.test(line)) {
-      const buf = [line.replace(/^\s*\$\$/, "")];
-      if (!/\$\$\s*$/.test(line) || line.trim() === "$$") {
+    // Display math $$...$$ or \[...\]
+    if (/^\s*(\$\$|\\\[)/.test(line)) {
+      const isBracket = /^\s*\\\[/.test(line);
+      const closeRe = isBracket ? /\\\]\s*$/ : /\$\$\s*$/;
+      const openRe = isBracket ? /^\s*\\\[/ : /^\s*\$\$/;
+      const buf = [line.replace(openRe, "")];
+      if (!closeRe.test(line) || line.trim() === "$$" || line.trim() === "\\[") {
         i++;
-        while (i < lines.length && !/\$\$\s*$/.test(lines[i])) { buf.push(lines[i]); i++; }
-        if (i < lines.length) buf.push(lines[i].replace(/\$\$\s*$/, ""));
+        while (i < lines.length && !closeRe.test(lines[i])) { buf.push(lines[i]); i++; }
+        if (i < lines.length) buf.push(lines[i].replace(closeRe, ""));
       } else {
-        buf[0] = buf[0].replace(/\$\$\s*$/, "");
+        buf[0] = buf[0].replace(closeRe, "");
       }
-      out.push(`<div class="math-block">${escapeHtml(buf.join("\n").trim())}</div>`);
+      out.push(`<div class="math-block">${renderKatexExpr(buf.join("\n"), true)}</div>`);
       i++;
       continue;
     }
@@ -249,38 +364,18 @@ function renderMarkdown(md) {
       continue;
     }
 
-    const listMatch = /^(\s*)([-*]|\d+\.)\s+(.*)$/.exec(line);
+    const listMatch = LIST_LINE_RE.exec(line);
     if (listMatch) {
-      const isOl = /\d+\./.test(listMatch[2]);
-      const startAttr = isOl ? ` start="${listMatch[2].replace(".", "")}"` : "";
-      const tag = isOl ? "ol" : "ul";
-      const items = [];
-      while (i < lines.length) {
-        const lm = /^(\s*)([-*]|\d+\.)\s+(.*)$/.exec(lines[i]);
-        if (!lm) break;
-        const itemIsOl = /\d+\./.test(lm[2]);
-        if (itemIsOl !== isOl) break;
-        let text = lm[3];
-        i++;
-        while (i < lines.length && lines[i].trim() && !/^(\s*)([-*]|\d+\.)\s+/.test(lines[i]) && !/^(#{1,4}|>|\x00CODE)/.test(lines[i]) && !(lines[i].includes("|") && i + 1 < lines.length && parseTableAlign(lines[i + 1]))) {
-          text += " " + lines[i].trim();
-          i++;
-        }
-        const task = /^\[( |x|X)\]\s+(.*)$/.exec(text);
-        if (task) {
-          const done = task[1].toLowerCase() === "x";
-          items.push(`<li class="task-item"><span class="chk${done ? " done" : ""}">${done ? "✓" : ""}</span><span>${inline(task[2])}</span></li>`);
-        } else {
-          items.push(`<li>${inline(text)}</li>`);
-        }
-      }
-      out.push(`<${tag}${startAttr}>${items.join("")}</${tag}>`);
+      const indent = listMatch[1].replace(/\t/g, "  ").length;
+      const res = renderNestedList(lines, i, indent, inline);
+      out.push(res.html);
+      i = res.nextIdx;
       continue;
     }
 
     const para = [line];
     i++;
-    while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s|\s*>|\s*[-*]\s|\s*\d+\.\s|\x00CODE|\s*(?:[-*_]){3,}\s*$|\s*\$\$)/.test(lines[i])) {
+    while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s|\s*>|\s*[-*]\s|\s*\d+\.\s|\x00CODE|\s*(?:[-*_]){3,}\s*$|\s*\$\$|\s*\\\[)/.test(lines[i])) {
       if (lines[i].includes("|") && i + 1 < lines.length && parseTableAlign(lines[i + 1])) break;
       para.push(lines[i]);
       i++;
@@ -289,6 +384,27 @@ function renderMarkdown(md) {
   }
 
   return out.join("").replace(/\x00CODE(\d+)\x00/g, (_, idx) => codeBlocks[Number(idx)] || "");
+}
+
+async function hydrateMermaidBoxes() {
+  if (typeof window.mermaid === "undefined") return;
+  const theme = document.documentElement.classList.contains("dark") ? "dark" : "default";
+  try {
+    window.mermaid.initialize({ startOnLoad: false, theme, securityLevel: "strict" });
+  } catch {
+    return;
+  }
+  const boxes = document.querySelectorAll(".mermaid-box[data-mermaid]:not([data-rendered])");
+  for (const box of boxes) {
+    box.setAttribute("data-rendered", "1");
+    const src = box.getAttribute("data-mermaid") || "";
+    try {
+      const res = await window.mermaid.render(`mmd_svg_${++mermaidSeq}`, src);
+      if (res?.svg) box.innerHTML = res.svg;
+    } catch {
+      /* keep fallback code view on syntax error */
+    }
+  }
 }
 
 function copyCode(btn) {
@@ -343,10 +459,7 @@ function renderConvList() {
   const q = (document.getElementById("searchInput").value || "").trim().toLowerCase();
   const listEl = document.getElementById("convList");
   const filtered = conversations
-    .filter((c) => {
-      if (!q) return true;
-      return (c.title + " " + c.summary + " " + c.id).toLowerCase().includes(q);
-    })
+    .filter((c) => !q || (c.title + " " + c.summary + " " + c.id).toLowerCase().includes(q))
     .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
 
   document.getElementById("newConvNav").classList.toggle("active", !activeId);
@@ -459,6 +572,9 @@ function startNewView() {
   activeId = null;
   activeConvMeta = null;
   activeStats = {};
+  olderMessages = [];
+  latestMessages = [];
+  hasMoreMessages = false;
   lastRenderSig = "new";
   artifacts = [];
   closeEventStream();
@@ -487,6 +603,12 @@ function fillPrompt(t) {
   el.focus();
 }
 
+function renderAllCurrentTurns() {
+  const merged = [...olderMessages, ...latestMessages];
+  renderTurns(merged);
+  hydrateMermaidBoxes();
+}
+
 function renderTurns(messages) {
   const chatCol = document.getElementById("chatCol");
   if (!messages.length) {
@@ -494,6 +616,9 @@ function renderTurns(messages) {
     return;
   }
   const blocks = [];
+  if (hasMoreMessages) {
+    blocks.push(`<div class="load-more-wrap"><button class="load-more-btn" onclick="loadOlderMessages()">↑ 加载更早消息（当前显示 ${messages.length} / 共 ${totalMessagesCount} 条）</button></div>`);
+  }
   let pendingTools = [];
 
   const flushTools = () => {
@@ -508,6 +633,8 @@ function renderTurns(messages) {
         detail: d.detail || "",
         output: d.output || "",
         exitCode: d.exitCode,
+        genericStep: d.genericStep,
+        hasFullOutput: d.hasFullOutput,
       }))
     );
     const visible = allDetails.filter((d) => !d.label.startsWith("Focus:") && d.label !== "Updated progress checklist");
@@ -520,12 +647,15 @@ function renderTurns(messages) {
         d.exitCode !== null && d.exitCode !== undefined ? `[exit ${d.exitCode}]` : "",
         d.output || "",
       ].filter(Boolean).join("\n");
+      const fullBtn = d.hasFullOutput && d.genericStep !== null
+        ? `<button class="full-out-btn" onclick="loadFullStepOutput(this, ${d.genericStep})">查看完整未截断输出</button>`
+        : "";
       return `<div class="step-item${hasOut ? " has-out" : ""}${itemOpen}" data-uid="${d.uid}">` +
         `<button class="step-row" onclick="toggleStepItem(this)">` +
         `<span class="step-idx">#${d.step}</span>` +
         `<span>${escapeHtml(d.label)}</span>` +
         `</button>` +
-        (hasOut ? `<div class="step-out">${escapeHtml(outBody)}</div>` : "") +
+        (hasOut ? `<div class="step-out"><div>${escapeHtml(outBody)}</div>${fullBtn}</div>` : "") +
         `</div>`;
     }).join("");
 
@@ -603,6 +733,35 @@ function renderTurns(messages) {
   }
   flushTools();
   chatCol.innerHTML = blocks.join("");
+}
+
+async function loadOlderMessages() {
+  if (!activeId) return;
+  const firstStep = (olderMessages[0] || latestMessages[0])?.stepIndex;
+  if (firstStep === undefined) return;
+  const sc = document.getElementById("chatScroll");
+  const prevHeight = sc.scrollHeight;
+  try {
+    const data = await api(`/api/conversations/${encodeURIComponent(activeId)}?limit=50&beforeStep=${firstStep}`);
+    olderMessages = [...(data.messages || []), ...olderMessages];
+    hasMoreMessages = Boolean(data.hasMore);
+    renderAllCurrentTurns();
+    sc.scrollTop = sc.scrollHeight - prevHeight;
+  } catch (e) { toast(e.message); }
+}
+
+async function loadFullStepOutput(btn, genericStep) {
+  if (!activeId) return;
+  btn.textContent = "加载中...";
+  try {
+    const res = await api(`/api/conversations/${encodeURIComponent(activeId)}/step/${genericStep}`);
+    const outBox = btn.parentElement?.querySelector("div");
+    if (outBox) outBox.textContent = res.content || "(空)";
+    btn.remove();
+  } catch (e) {
+    btn.textContent = "加载失败";
+    toast(e.message);
+  }
 }
 
 function toggleThought(btn) {
@@ -710,6 +869,7 @@ async function renderAux() {
       ["Input Tokens", String(activeStats.inputTokens || 0)],
       ["Output Tokens", String(activeStats.outputTokens || 0)],
       ["Transcript Steps", String(activeStats.totalEntries || 0)],
+      ["Total Turns", String(totalMessagesCount || 0)],
     ].map(([k, v]) => `<div class="kv-row"><span class="kv-k">${escapeHtml(k)}</span><span class="kv-v">${escapeHtml(v)}</span></div>`).join("");
   }
 }
@@ -741,18 +901,33 @@ function openEventStream(id) {
   eventSource = new EventSource(`/api/events?conversationId=${encodeURIComponent(id)}`);
   eventSource.onopen = () => document.getElementById("sseDot")?.classList.add("live");
   eventSource.addEventListener("update", () => {
-    if (activeId === id) loadConversation(id, true).catch(() => {});
+    if (activeId === id) loadConversation(id, false, true).catch(() => {});
   });
   eventSource.onerror = () => document.getElementById("sseDot")?.classList.remove("live");
 }
 
-async function loadConversation(id, scrollBottom) {
-  const data = await api(`/api/conversations/${encodeURIComponent(id)}`);
+async function loadConversation(id, scrollBottom, fromSse = false) {
+  const wasNear = isNearBottom();
+  const data = await api(`/api/conversations/${encodeURIComponent(id)}?limit=50`);
   const conv = data.conversation || {};
   const msgs = data.messages || [];
   activeConvMeta = conv;
   activeStats = data.stats || {};
   artifacts = data.artifacts || [];
+  totalMessagesCount = data.totalMessages || msgs.length;
+
+  // Auto-select matching Git repository root when opening a conversation
+  if (scrollBottom && data.suggestedRoot) {
+    const rSel = document.getElementById("rootSelect");
+    const hasOpt = Array.from(rSel.options).some((o) => o.value === data.suggestedRoot);
+    if (!hasOpt) {
+      const opt = document.createElement("option");
+      opt.value = data.suggestedRoot;
+      opt.textContent = data.suggestedRoot.split("/").pop() || data.suggestedRoot;
+      rSel.prepend(opt);
+    }
+    rSel.value = data.suggestedRoot;
+  }
 
   document.getElementById("topTitle").textContent = conv.title || conv.summary || id;
   const stEl = document.getElementById("topState");
@@ -769,6 +944,7 @@ async function loadConversation(id, scrollBottom) {
   const sig = [
     id,
     msgs.length,
+    totalMessagesCount,
     last?.stepIndex || 0,
     last?.text?.length || 0,
     last?.thinking?.length || 0,
@@ -779,12 +955,26 @@ async function loadConversation(id, scrollBottom) {
   ].join(":");
 
   if (sig !== lastRenderSig) {
+    const isInitialLoad = lastRenderSig === "";
     lastRenderSig = sig;
-    renderTurns(msgs);
-    if (auxTab === "artifacts" || auxTab === "details") renderAux();
-    if (scrollBottom) {
-      const sc = document.getElementById("chatScroll");
-      sc.scrollTop = sc.scrollHeight;
+    latestMessages = msgs;
+    if (isInitialLoad) {
+      olderMessages = [];
+      hasMoreMessages = Boolean(data.hasMore);
+    } else if (olderMessages.length) {
+      const minLatest = latestMessages[0]?.stepIndex ?? Infinity;
+      olderMessages = olderMessages.filter((m) => m.stepIndex < minLatest);
+    }
+    renderAllCurrentTurns();
+    if (auxTab === "artifacts" || auxTab === "details" || auxTab === "changes") renderAux();
+    if (scrollBottom || (fromSse && wasNear)) {
+      scrollToBottom(false);
+    } else if (fromSse && !wasNear) {
+      const btn = document.getElementById("scrollBottomBtn");
+      if (btn) {
+        btn.classList.add("show", "unread");
+        btn.textContent = "↓ 有新消息";
+      }
     }
   }
 }
@@ -792,6 +982,8 @@ async function loadConversation(id, scrollBottom) {
 async function selectConv(id) {
   activeId = id;
   lastRenderSig = "";
+  olderMessages = [];
+  latestMessages = [];
   pendingImages = [];
   renderAttachments();
   renderConvList();
@@ -909,7 +1101,8 @@ function onComposerKey(e) {
     document.getElementById("typeahead").classList.remove("open");
     return;
   }
-  if (e.key === "Enter" && !e.shiftKey && window.innerWidth > 820) {
+  const hasFinePointer = window.matchMedia && window.matchMedia("(pointer: fine)").matches;
+  if (e.key === "Enter" && !e.shiftKey && hasFinePointer) {
     e.preventDefault();
     submitMessage();
   }
@@ -954,18 +1147,58 @@ async function submitMessage() {
   }
 }
 
-/* Auth Settings Modal */
+/* Mobile Touch Swipe Gestures for Sidebar */
+function setupTouchGestures() {
+  let startX = 0;
+  let startY = 0;
+  let tracking = false;
+  document.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1) return;
+    startX = e.touches[0].clientX;
+    startY = e.touches[0].clientY;
+    const sb = document.getElementById("sidebar");
+    tracking = startX < 32 || !sb.classList.contains("collapsed");
+  }, { passive: true });
+  document.addEventListener("touchend", (e) => {
+    if (!tracking || !e.changedTouches.length) return;
+    tracking = false;
+    const dx = e.changedTouches[0].clientX - startX;
+    const dy = Math.abs(e.changedTouches[0].clientY - startY);
+    if (dy > 60) return;
+    if (startX < 32 && dx > 55) toggleSidebar(false);
+    else if (dx < -65 && window.innerWidth <= 820) toggleSidebar(true);
+  }, { passive: true });
+}
+
+/* Auth Settings & QR Modal */
 function renderSettingsModal() {
   const mode = serverInfo.authMode || "none";
   document.getElementById("mNone").classList.toggle("active", mode === "none");
   document.getElementById("mCode").classList.toggle("active", mode === "code");
   document.getElementById("mToken").classList.toggle("active", mode === "token");
   const ip = serverInfo.lanIps?.[0]?.address || "127.0.0.1";
-  const base = `http://${ip}:${serverInfo.port || 18440}`;
+  const port = serverInfo.port || 18440;
+  const suffix = mode === "code" ? `/?code=${serverInfo.authCode || ""}` : mode === "token" ? `/?token=${serverInfo.authToken || ""}` : "/";
+  const fullUrl = `http://${ip}:${port}${suffix}`;
+  const mdnsUrl = serverInfo.mdnsHost ? `http://${serverInfo.mdnsHost}:${port}${suffix}` : "";
+
+  const qrBox = document.getElementById("authQrBox");
+  if (qrBox && typeof window.qrcode === "function") {
+    try {
+      const qr = window.qrcode(0, "M");
+      qr.addData(fullUrl);
+      qr.make();
+      qrBox.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2 }) +
+        `<div class="qr-sub">扫码打开：${escapeHtml(fullUrl)}${mdnsUrl ? `<br/>mDNS：${escapeHtml(mdnsUrl)}` : ""}</div>`;
+    } catch {
+      qrBox.innerHTML = "";
+    }
+  }
+
   const box = document.getElementById("authSecretBox");
-  if (mode === "none") box.textContent = `当前模式：无认证\n直接打开：${base}/`;
-  else if (mode === "code") box.textContent = `6 位验证码：${serverInfo.authCode || "******"}\n或链接：${base}/?code=${serverInfo.authCode || ""}`;
-  else box.textContent = `Token：${serverInfo.authToken || ""}\n链接：${base}/?token=${serverInfo.authToken || ""}`;
+  if (mode === "none") box.textContent = `当前模式：无认证\n直接打开：${fullUrl}`;
+  else if (mode === "code") box.textContent = `6 位验证码：${serverInfo.authCode || "******"}\n或链接：${fullUrl}`;
+  else box.textContent = `Token：${serverInfo.authToken || ""}\n链接：${fullUrl}`;
 }
 
 async function openSettings() {
@@ -1041,6 +1274,7 @@ async function refreshAll() {
 }
 
 applyInitialTheme();
+setupTouchGestures();
 if (window.innerWidth <= 820) toggleSidebar(true);
 (async () => {
   await bootstrapSelectors();

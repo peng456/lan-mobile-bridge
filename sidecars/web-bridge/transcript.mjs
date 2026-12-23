@@ -91,24 +91,62 @@ function parseQuestionAnswers(rawContent) {
   return answers;
 }
 
-function cleanGenericOutput(raw) {
+function cleanGenericOutput(raw, maxLen = 4500) {
   const text = String(raw || "")
     .replace(/^Created At:.*\n?/gm, "")
     .replace(/^Completed At:.*\n?/gm, "")
     .trim();
-  return text.length > 4500 ? `${text.slice(0, 4500)}\n…(truncated)` : text;
+  return text.length > maxLen ? `${text.slice(0, maxLen)}\n…(truncated)` : text;
 }
 
-export function getTranscriptLogPath(conversationId) {
+export function getTranscriptLogPath(conversationId, { full = false } = {}) {
   if (!isValidConversationId(conversationId)) return "";
-  return join(getAppDataDir(), "brain", conversationId.trim(), ".system_generated", "logs", "transcript.jsonl");
+  const file = full ? "transcript_full.jsonl" : "transcript.jsonl";
+  return join(getAppDataDir(), "brain", conversationId.trim(), ".system_generated", "logs", file);
 }
 
-/** Read and parse a conversation's transcript.jsonl into rich structured turns + stats. */
-export function readTranscriptDetail(conversationId, { limit = 180 } = {}) {
+/** Read a specific step's full untruncated content from transcript_full.jsonl (falling back to transcript.jsonl). */
+export function readFullStepContent(conversationId, stepIndex) {
+  if (!isValidConversationId(conversationId)) return { ok: false, error: "无效的会话 ID" };
+  const targetStep = Number(stepIndex);
+  if (!Number.isInteger(targetStep) || targetStep < 0) return { ok: false, error: "无效的 stepIndex" };
+
+  const fullPath = getTranscriptLogPath(conversationId, { full: true });
+  const compactPath = getTranscriptLogPath(conversationId, { full: false });
+  const pathToRead = existsSync(fullPath) ? fullPath : compactPath;
+  if (!pathToRead || !existsSync(pathToRead)) return { ok: false, error: "日志不存在" };
+
+  const raw = readFileSync(pathToRead, "utf8");
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const entry = JSON.parse(line);
+      if (entry?.step_index === targetStep) {
+        return {
+          ok: true,
+          stepIndex: targetStep,
+          content: cleanGenericOutput(entry.content || "", 100_000),
+          exitCode: typeof entry.exit_code === "number" ? entry.exit_code : null,
+        };
+      }
+    } catch {
+      /* ignore malformed line */
+    }
+  }
+  return { ok: false, error: "未找到对应步骤" };
+}
+
+/** Read and parse a conversation's transcript.jsonl into paginated structured turns + stats. */
+export function readTranscriptDetail(conversationId, { limit = 50, beforeStep = null } = {}) {
   const logPath = getTranscriptLogPath(conversationId);
   if (!logPath || !existsSync(logPath)) {
-    return { messages: [], stats: { totalEntries: 0, inputTokens: 0, outputTokens: 0, lastModel: "" }, referencedPaths: [] };
+    return {
+      messages: [],
+      hasMore: false,
+      totalMessages: 0,
+      stats: { totalEntries: 0, inputTokens: 0, outputTokens: 0, lastModel: "" },
+      referencedPaths: [],
+    };
   }
 
   const raw = readFileSync(logPath, "utf8");
@@ -182,7 +220,6 @@ export function readTranscriptDetail(conversationId, { limit = 180 } = {}) {
       }
 
       const otherCalls = rawCalls.filter((tc) => tc?.name !== "ask_question");
-      // Collect matching GENERIC outputs immediately following this PLANNER_RESPONSE
       const genericOutputs = [];
       for (let j = i + 1; j < entries.length; j++) {
         if (entries[j]?.type === "GENERIC") {
@@ -195,11 +232,14 @@ export function readTranscriptDetail(conversationId, { limit = 180 } = {}) {
       const toolDetails = otherCalls.map((tc, idx) => {
         const base = summarizeToolCall(tc);
         const gen = genericOutputs[idx];
+        const truncated = Array.isArray(gen?.truncated_fields) && gen.truncated_fields.includes("content");
         return {
           ...base,
           status: gen?.status || "PENDING",
           exitCode: typeof gen?.exit_code === "number" ? gen.exit_code : null,
           output: gen ? cleanGenericOutput(gen.content) : "",
+          genericStep: typeof gen?.step_index === "number" ? gen.step_index : null,
+          hasFullOutput: truncated,
         };
       }).filter((t) => t.name);
 
@@ -228,8 +268,16 @@ export function readTranscriptDetail(conversationId, { limit = 180 } = {}) {
     }
   }
 
+  const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 500));
+  const pool = beforeStep !== null && Number.isFinite(Number(beforeStep))
+    ? items.filter((m) => m.stepIndex < Number(beforeStep))
+    : items;
+  const page = pool.slice(-safeLimit);
+
   return {
-    messages: items.slice(-limit),
+    messages: page,
+    hasMore: pool.length > page.length,
+    totalMessages: items.length,
     stats: { totalEntries: entries.length, inputTokens, outputTokens, lastModel },
     referencedPaths: Array.from(referencedPaths),
   };
@@ -239,7 +287,6 @@ export function readTranscriptMessages(conversationId, opts = {}) {
   return readTranscriptDetail(conversationId, opts).messages;
 }
 
-/** List top-level artifact files in a conversation's brain directory. */
 export function listConversationArtifacts(conversationId) {
   if (!isValidConversationId(conversationId)) return [];
   const dir = join(getAppDataDir(), "brain", conversationId.trim());
@@ -250,9 +297,7 @@ export function listConversationArtifacts(conversationId) {
     const full = join(dir, name);
     try {
       const st = statSync(full);
-      if (st.isFile()) {
-        out.push({ name, size: st.size, mtime: st.mtime.toISOString() });
-      }
+      if (st.isFile()) out.push({ name, size: st.size, mtime: st.mtime.toISOString() });
     } catch {
       /* ignore unreadable entries */
     }
@@ -262,9 +307,7 @@ export function listConversationArtifacts(conversationId) {
 
 function readSafeFile(baseDir, rawName) {
   const safeName = basename(String(rawName || "").trim());
-  if (!safeName || safeName.startsWith(".") || safeName !== String(rawName || "").trim()) {
-    return null;
-  }
+  if (!safeName || safeName.startsWith(".") || safeName !== String(rawName || "").trim()) return null;
   const full = join(baseDir, safeName);
   if (!existsSync(full)) return null;
   const st = statSync(full);
@@ -324,15 +367,9 @@ export function scanLocalBrainConversations({ limit = 60 } = {}) {
   return list.sort((a, b) => b.updateTime.localeCompare(a.updateTime)).slice(0, limit);
 }
 
-function lsConfig() {
-  return {
-    addr: process.env.ANTIGRAVITY_LS_ADDRESS || "",
-    csrf: process.env.ANTIGRAVITY_CSRF_TOKEN || "",
-  };
-}
-
 async function callConversationService(method, payload) {
-  const { addr, csrf } = lsConfig();
+  const addr = process.env.ANTIGRAVITY_LS_ADDRESS || "";
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN || "";
   if (!addr || !csrf) return { ok: false, error: "未连接桌面端 LanguageServer" };
   try {
     const resp = await fetch(`http://${addr}/product.v1.ConversationService/${method}`, {

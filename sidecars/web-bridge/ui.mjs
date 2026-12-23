@@ -52,6 +52,7 @@ export function renderMobileHtml() {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
 <title>Antigravity</title>
+<link rel="stylesheet" href="/public/vendor/katex.min.css" />
 <link rel="stylesheet" href="/public/styles.css" />
 </head>
 <body>
@@ -93,9 +94,9 @@ export function renderMobileHtml() {
     </div>
     <div class="conv-list" id="convList"></div>
     <div class="sb-footer">
-      <button class="sb-meta" id="sbMeta" onclick="openSettings()" title="点击切换认证模式">LAN Bridge</button>
-      <button class="icon-btn" title="认证设置" onclick="openSettings()">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      <button class="sb-meta" id="sbMeta" onclick="openSettings()" title="查看二维码、mDNS 与认证设置">LAN Bridge</button>
+      <button class="icon-btn" title="二维码与认证设置" onclick="openSettings()">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zm4 4h3v3h-3zm0-4h3m-4 4v3"/></svg>
       </button>
       <button class="icon-btn" title="切换浅色/深色主题" onclick="toggleTheme()">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
@@ -120,10 +121,11 @@ export function renderMobileHtml() {
     </div>
 
     <div class="canvas-row">
-      <section class="canvas-card">
-        <div class="chat-scroll" id="chatScroll">
+      <section class="canvas-card" style="position:relative">
+        <div class="chat-scroll" id="chatScroll" onscroll="onChatScroll()">
           <div class="chat-col" id="chatCol"></div>
         </div>
+        <button class="scroll-bottom-btn" id="scrollBottomBtn" onclick="scrollToBottom(true)" title="回到底部">↓ 回到底部</button>
         <div class="composer-dock">
           <div class="composer" style="position:relative">
             <div class="typeahead" id="typeahead"></div>
@@ -172,9 +174,10 @@ export function renderMobileHtml() {
 <div class="modal-bg" id="settingsModal" onclick="if(event.target===this)closeSettings()">
   <div class="modal">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-      <h3 style="margin:0">内网访问认证设置</h3>
+      <h3 style="margin:0">扫码访问 &amp; 认证设置</h3>
       <button class="icon-btn" onclick="closeSettings()">✕</button>
     </div>
+    <div class="qr-wrap" id="authQrBox"></div>
     <button class="mode-btn" id="mNone" onclick="setAuthMode('none')"><span>1. 无认证（局域网直接访问）</span><span>none</span></button>
     <button class="mode-btn" id="mCode" onclick="setAuthMode('code')"><span>2. 6 位数字验证码</span><span>code</span></button>
     <button class="mode-btn" id="mToken" onclick="setAuthMode('token')"><span>3. 随机令牌（Token）</span><span>token</span></button>
@@ -206,18 +209,20 @@ export function renderMobileHtml() {
 </div>
 
 <div class="toast" id="toast"></div>
+<script src="/public/vendor/katex.min.js"></script>
+<script src="/public/vendor/mermaid.min.js"></script>
+<script src="/public/vendor/qrcode.js"></script>
 <script src="/public/app.js"></script>
 </body>
 </html>`;
 }
 
-export function renderAuxPaneHtml({ state, lanUrls = [], port = 18440, isSidecar = false } = {}) {
+export function renderAuxPaneHtml({ state, lanUrls = [], mdnsHost = "", port = 18440, isSidecar = false } = {}) {
   const ipBase = lanUrls[0] || `http://127.0.0.1:${port}`;
   const mode = state?.mode || "none";
-  const accessUrl =
-    mode === "none" ? `${ipBase}/` :
-    mode === "code" ? `${ipBase}/?code=${state.code}` :
-    `${ipBase}/?token=${state.token}`;
+  const suffix = mode === "none" ? "/" : mode === "code" ? `/?code=${state.code}` : `/?token=${state.token}`;
+  const accessUrl = `${ipBase}${suffix}`;
+  const mdnsUrl = mdnsHost ? `http://${mdnsHost}:${port}${suffix}` : "";
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -241,7 +246,8 @@ export function renderAuxPaneHtml({ state, lanUrls = [], port = 18440, isSidecar
   <div class="card">
     <h2>内网访问地址（${isSidecar ? "Desktop Sidecar" : "预览模式"}）</h2>
     <code>${accessUrl}</code>
-    ${mode === "code" ? `<div>6 位验证码：<strong>${state.code}</strong></div>` : ""}
+    ${mdnsUrl ? `<div style="font-size:11.5px;color:#6b7280">mDNS 域名：${mdnsUrl}</div>` : ""}
+    ${mode === "code" ? `<div style="margin-top:4px">6 位验证码：<strong>${state.code}</strong></div>` : ""}
     <div class="row">
       <button class="pri" onclick="navigator.clipboard?.writeText('${accessUrl}')">复制访问链接</button>
     </div>

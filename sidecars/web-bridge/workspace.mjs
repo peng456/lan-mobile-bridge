@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { getAppDataDir, isValidConversationId } from "./transcript.mjs";
 
 const BLOCKED_BASENAMES = new Set([
@@ -79,16 +79,53 @@ export function listWorkspaceRoots() {
     /* ignore */
   }
 
-  add(join(getAppDataDir(), "scratch"), "antigravity-scratch");
+  // Also include git repos inside scratch
+  const scratchDir = join(getAppDataDir(), "scratch");
+  try {
+    if (existsSync(scratchDir)) {
+      for (const sub of readdirSync(scratchDir, { withFileTypes: true })) {
+        if (sub.isDirectory() && existsSync(join(scratchDir, sub.name, ".git"))) {
+          add(join(scratchDir, sub.name), sub.name);
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+
+  add(scratchDir, "antigravity-scratch");
   add(join(homedir(), ".gemini", "config", "plugins"), "plugins");
   add(join(getAppDataDir(), "brain"), "brain-artifacts");
   return roots;
 }
 
+/** Walk upward from referenced paths to detect the nearest matching Git repository root. */
+export function detectGitRootFromPaths(paths = []) {
+  for (const raw of paths) {
+    let cur = String(raw || "").trim();
+    if (!cur.startsWith("/")) continue;
+    try {
+      if (existsSync(cur) && statSync(cur).isFile()) cur = dirname(cur);
+    } catch {
+      cur = dirname(cur);
+    }
+    for (let depth = 0; depth < 8 && cur && cur !== "/"; depth++) {
+      if (existsSync(join(cur, ".git")) && isWithinAllowedRoots(cur)) {
+        return cur;
+      }
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  return "";
+}
+
 function isSensitivePath(resolved) {
   const base = basename(resolved).toLowerCase();
   if (BLOCKED_BASENAMES.has(base)) return true;
-  if (/\.(pem|key|p12)$/i.test(base)) return true;
+  if (/^\.env(\.|$)/i.test(base)) return true;
+  if (/\.(pem|key|p12|keystore)$/i.test(base)) return true;
   if (resolved.includes("/.ssh/") || resolved.includes("/.gnupg/")) return true;
   if (resolved === join(homedir(), ".gemini", "config", "config.json")) return true;
   return false;

@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { existsSync, readFileSync, statSync, watch } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, watch } from "node:fs";
 import { createServer } from "node:http";
-import { homedir, networkInterfaces } from "node:os";
-import { dirname, extname, join } from "node:path";
+import { homedir, hostname, networkInterfaces } from "node:os";
+import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAuthStore, tokensEqual, VALID_MODES } from "./auth.mjs";
 import {
@@ -13,12 +13,14 @@ import {
   isValidConversationId,
   listConversationArtifacts,
   readConversationArtifact,
+  readFullStepContent,
   readTranscriptDetail,
   readUploadedImage,
   updateConversationAnnotations,
 } from "./transcript.mjs";
 import { renderAuthHtml, renderAuxPaneHtml, renderMobileHtml } from "./ui.mjs";
 import {
+  detectGitRootFromPaths,
   getCachedModels,
   getGitDiffSummary,
   listAvailableSkills,
@@ -30,7 +32,7 @@ import {
 } from "./workspace.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const PUBLIC_DIR = join(__dirname, "public");
+const PUBLIC_DIR = realpathSync(join(__dirname, "public"));
 const WRAPPER_AGENTAPI = join(homedir(), ".gemini", "antigravity", "bin", "agentapi");
 
 function parseArgs(argv) {
@@ -61,6 +63,12 @@ function getLanIpv4Addresses() {
   return ips;
 }
 
+function getMdnsHost() {
+  const h = hostname().trim();
+  if (!h) return "";
+  return h.endsWith(".local") ? h : `${h}.local`;
+}
+
 function parseCookies(header) {
   const out = {};
   for (const part of String(header || "").split(";")) {
@@ -74,7 +82,7 @@ function parseCookies(header) {
 }
 
 function readRawBody(req, maxBytes = 256 * 1024) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolveDone, reject) => {
     let size = 0;
     const chunks = [];
     req.on("data", (chunk) => {
@@ -86,7 +94,7 @@ function readRawBody(req, maxBytes = 256 * 1024) {
       }
       chunks.push(chunk);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("end", () => resolveDone(Buffer.concat(chunks).toString("utf8")));
     req.on("error", reject);
   });
 }
@@ -119,6 +127,36 @@ function sendHtml(res, status, html) {
   res.end(html);
 }
 
+function servePublicAsset(urlPath, res) {
+  const rel = urlPath.replace(/^\/public\//, "");
+  let resolved;
+  try {
+    resolved = realpathSync(resolve(PUBLIC_DIR, rel));
+  } catch {
+    sendJson(res, 404, { ok: false, error: "Asset not found" });
+    return;
+  }
+  if (!resolved.startsWith(`${PUBLIC_DIR}/`) || !existsSync(resolved) || !statSync(resolved).isFile()) {
+    sendJson(res, 404, { ok: false, error: "Asset not found" });
+    return;
+  }
+  const ext = extname(resolved).toLowerCase();
+  const mimes = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".svg": "image/svg+xml",
+  };
+  const data = readFileSync(resolved);
+  const cache = rel.startsWith("vendor/") ? "public, max-age=86400" : "no-store";
+  res.writeHead(200, {
+    "Content-Type": mimes[ext] || "application/octet-stream",
+    "Content-Length": data.length,
+    "Cache-Control": cache,
+  });
+  res.end(data);
+}
+
 function sessionCookieValue(mode, secret) {
   return createHmac("sha256", secret).update(`lan-bridge:${mode}`).digest("hex");
 }
@@ -140,13 +178,13 @@ function resolveAgentApi() {
 function execAgentApi(args) {
   const target = resolveAgentApi();
   if (!target) return Promise.resolve({ ok: false, error: "未找到 agentapi 可执行文件" });
-  return new Promise((resolve) => {
+  return new Promise((resolveDone) => {
     execFile(target.bin, [...target.prefix, ...args], { timeout: 30_000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
-        resolve({ ok: false, error: String(stderr || stdout || err.message || err).trim() });
+        resolveDone({ ok: false, error: String(stderr || stdout || err.message || err).trim() });
         return;
       }
-      resolve({ ok: true, stdout: String(stdout || "").trim() });
+      resolveDone({ ok: true, stdout: String(stdout || "").trim() });
     });
   });
 }
@@ -198,7 +236,6 @@ async function main() {
     const clientIp = req.socket?.remoteAddress || "unknown";
     const st = authStore.getState();
 
-    // Form login submission for code / token modes
     if (req.method === "POST" && url.pathname === "/auth/login") {
       if (st.mode === "none") {
         res.writeHead(302, { Location: "/" });
@@ -221,7 +258,6 @@ async function main() {
       return;
     }
 
-    // Query-param login (?code=123456 or ?token=...)
     const querySecret = st.mode === "code" ? (url.searchParams.get("code") || "") : (url.searchParams.get("token") || "");
     if (st.mode !== "none" && querySecret) {
       const check = authStore.verifySecret(querySecret, clientIp);
@@ -235,7 +271,6 @@ async function main() {
       return;
     }
 
-    // Authenticate request
     let authed = st.mode === "none";
     if (!authed) {
       const cookies = parseCookies(req.headers.cookie);
@@ -266,18 +301,8 @@ async function main() {
       return;
     }
 
-    // Static assets (styles.css, app.js)
-    if (req.method === "GET" && (url.pathname === "/public/styles.css" || url.pathname === "/public/app.js")) {
-      const rel = url.pathname.replace(/^\/public\//, "");
-      const full = join(PUBLIC_DIR, rel);
-      if (!existsSync(full)) {
-        sendJson(res, 404, { ok: false, error: "Asset not found" });
-        return;
-      }
-      const data = readFileSync(full);
-      const mime = extname(rel) === ".css" ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8";
-      res.writeHead(200, { "Content-Type": mime, "Content-Length": data.length, "Cache-Control": "no-store" });
-      res.end(data);
+    if (req.method === "GET" && url.pathname.startsWith("/public/")) {
+      servePublicAsset(url.pathname, res);
       return;
     }
 
@@ -286,7 +311,6 @@ async function main() {
       return;
     }
 
-    // Real-time Server-Sent Events for transcript updates
     if (req.method === "GET" && url.pathname === "/api/events") {
       const convId = url.searchParams.get("conversationId") || "";
       res.writeHead(200, {
@@ -297,7 +321,6 @@ async function main() {
       res.write("retry: 2000\n\n");
 
       const logPath = isValidConversationId(convId) ? getTranscriptLogPath(convId) : "";
-      let lastSig = "";
       const readSig = () => {
         if (!logPath || !existsSync(logPath)) return "";
         try {
@@ -307,7 +330,7 @@ async function main() {
           return "";
         }
       };
-      lastSig = readSig();
+      let lastSig = readSig();
 
       const pushIfChanged = () => {
         const next = readSig();
@@ -343,6 +366,7 @@ async function main() {
         agentApiAvailable: Boolean(resolveAgentApi()),
         lsConnected: Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN),
         lanIps: getLanIpv4Addresses(),
+        mdnsHost: getMdnsHost(),
         port: cfg.port,
         authMode: cur.mode,
         authCode: cur.code,
@@ -435,18 +459,35 @@ async function main() {
         sendJson(res, 400, { ok: false, error: "无效的会话 ID" });
         return;
       }
+      const limit = Number(url.searchParams.get("limit") || "50");
+      const beforeStepRaw = url.searchParams.get("beforeStep");
+      const beforeStep = beforeStepRaw !== null && beforeStepRaw !== "" ? Number(beforeStepRaw) : null;
+
       const list = await fetchConversations({ limit: 100, includeArchived: true });
       const conversation = list.find((c) => c.id === id) || { id };
-      const detail = readTranscriptDetail(id, { limit: 180 });
+      const detail = readTranscriptDetail(id, { limit, beforeStep });
       const artifacts = listConversationArtifacts(id);
+      const suggestedRoot = detectGitRootFromPaths(detail.referencedPaths);
       sendJson(res, 200, {
         ok: true,
         conversation,
         messages: detail.messages,
+        hasMore: detail.hasMore,
+        totalMessages: detail.totalMessages,
         stats: detail.stats,
         referencedPaths: detail.referencedPaths,
+        suggestedRoot,
         artifacts,
       });
+      return;
+    }
+
+    const stepMatch = /^\/api\/conversations\/([^/]+)\/step\/(\d+)$/.exec(url.pathname);
+    if (req.method === "GET" && stepMatch) {
+      const id = decodeURIComponent(stepMatch[1]);
+      const stepIndex = Number(stepMatch[2]);
+      const out = readFullStepContent(id, stepIndex);
+      sendJson(res, out.ok ? 200 : 404, out);
       return;
     }
 
@@ -478,11 +519,7 @@ async function main() {
         sendJson(res, 404, { ok: false, error: "产物文件不存在" });
         return;
       }
-      res.writeHead(200, {
-        "Content-Type": file.mime,
-        "Content-Length": file.data.length,
-        "Cache-Control": "no-store",
-      });
+      res.writeHead(200, { "Content-Type": file.mime, "Content-Length": file.data.length, "Cache-Control": "no-store" });
       res.end(file.data);
       return;
     }
@@ -509,11 +546,7 @@ async function main() {
         sendJson(res, 404, { ok: false, error: "图片不存在" });
         return;
       }
-      res.writeHead(200, {
-        "Content-Type": file.mime,
-        "Content-Length": file.data.length,
-        "Cache-Control": "private, max-age=3600",
-      });
+      res.writeHead(200, { "Content-Type": file.mime, "Content-Length": file.data.length, "Cache-Control": "private, max-age=3600" });
       res.end(file.data);
       return;
     }
@@ -582,9 +615,9 @@ async function main() {
     sendJson(res, 404, { ok: false, error: "Not Found" });
   });
 
-  await new Promise((resolve, reject) => {
+  await new Promise((resolveDone, reject) => {
     server.once("error", reject);
-    server.listen(cfg.port, cfg.host, () => resolve());
+    server.listen(cfg.port, cfg.host, () => resolveDone());
   });
 
   const cur = authStore.getState();
@@ -612,7 +645,7 @@ async function main() {
         }
         return;
       }
-      sendHtml(res, 200, renderAuxPaneHtml({ state: authStore.getState(), lanUrls, port: cfg.port, isSidecar }));
+      sendHtml(res, 200, renderAuxPaneHtml({ state: authStore.getState(), lanUrls, mdnsHost: getMdnsHost(), port: cfg.port, isSidecar }));
     });
     auxServer.listen(auxPort, "127.0.0.1", () => {
       process.stderr.write(`[lan-mobile-bridge] aux pane on http://127.0.0.1:${auxPort}\n`);
