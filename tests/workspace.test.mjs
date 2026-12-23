@@ -3,7 +3,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { readSafeWorkspaceFile, saveUploadedImage } from "../sidecars/web-bridge/workspace.mjs";
+import { parseAgyModelsOutput, readSafeWorkspaceFile, saveUploadedImage } from "../sidecars/web-bridge/workspace.mjs";
+
+test("parseAgyModelsOutput parses both tab-separated and space-separated model lines", () => {
+  const sample = "Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\nclaude-sonnet-5-5-high  Claude Sonnet 5.5 (High)\n";
+  assert.deepEqual(parseAgyModelsOutput(sample), [
+    { id: "gemini-4-neon-high", label: "Gemini Neon (High)" },
+    { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)" },
+  ]);
+});
 
 const CONV_ID = "11111111-2222-3333-4444-555555555555";
 

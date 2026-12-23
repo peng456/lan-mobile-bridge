@@ -961,6 +961,12 @@ async function loadConversation(id, scrollBottom, fromSse = false) {
     if (isInitialLoad) {
       olderMessages = [];
       hasMoreMessages = Boolean(data.hasMore);
+      if (activeStats.lastModel) {
+        const mSel = document.getElementById("modelSelect");
+        if (mSel && Array.from(mSel.options).some((o) => o.value === activeStats.lastModel)) {
+          mSel.value = activeStats.lastModel;
+        }
+      }
     } else if (olderMessages.length) {
       const minLatest = latestMessages[0]?.stepIndex ?? Infinity;
       olderMessages = olderMessages.filter((m) => m.stepIndex < minLatest);

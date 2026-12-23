@@ -16,13 +16,29 @@ const BLOCKED_BASENAMES = new Set([
 ]);
 
 const DEFAULT_MODELS = [
-  { id: "gemini-4-hydrogen-high", label: "Gemini Hydrogen (High)" },
-  { id: "gemini-4-carbon-high", label: "Gemini Carbon (High)" },
   { id: "gemini-4-neon-high", label: "Gemini Neon (High)" },
+  { id: "gemini-4-neon-xhigh", label: "Gemini Neon (XHigh)" },
+  { id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" },
+  { id: "gemini-4-neon-low", label: "Gemini Neon (Low)" },
+  { id: "gemini-4-carbon-medium", label: "Gemini Carbon (Medium)" },
+  { id: "gemini-4-carbon-high", label: "Gemini Carbon (High)" },
+  { id: "gemini-4-carbon-low", label: "Gemini Carbon (Low)" },
+  { id: "gemini-helium-high", label: "Gemini Helium (High)" },
+  { id: "gemini-helium-xhigh", label: "Gemini Helium (XHigh)" },
+  { id: "gemini-helium-medium", label: "Gemini Helium (Medium)" },
+  { id: "gemini-helium-low", label: "Gemini Helium (Low)" },
+  { id: "gemini-4-hydrogen-high", label: "Gemini Hydrogen (High)" },
+  { id: "gemini-4-hydrogen-xhigh", label: "Gemini Hydrogen (XHigh)" },
+  { id: "gemini-4-hydrogen-medium", label: "Gemini Hydrogen (Medium)" },
+  { id: "gemini-4-hydrogen-low", label: "Gemini Hydrogen (Low)" },
   { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
-  { id: "flash", label: "flash (Fast)" },
-  { id: "pro", label: "pro (Reasoning)" },
-  { id: "flash_lite", label: "flash_lite" },
+  { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)" },
+  { id: "claude-opus-5-5-low", label: "Claude Opus 5.5 (Low)" },
+  { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)" },
+  { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
+  { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)" },
+  { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)" },
+  { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)" },
 ];
 
 let cachedModels = [...DEFAULT_MODELS];
@@ -32,19 +48,36 @@ export function getCachedModels() {
   return cachedModels;
 }
 
+export function parseAgyModelsOutput(stdout) {
+  const parsed = [];
+  for (const line of String(stdout || "").split("\n")) {
+    const clean = line.replace(/\r/g, "").trim();
+    const m = /^([a-z0-9._-]+)(?:\t|\s{2,})(.+)$/i.exec(clean);
+    if (m) parsed.push({ id: m[1].trim(), label: m[2].trim() });
+  }
+  return parsed;
+}
+
+function resolveAgyBin() {
+  const candidates = [
+    join(homedir(), ".local", "bin", "agy"),
+    "/usr/local/bin/agy",
+    "/opt/homebrew/bin/agy",
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return "agy";
+}
+
 export function refreshModelsInBackground() {
   if (modelRefreshStarted) return;
   modelRefreshStarted = true;
-  execFile("agy", ["models"], { timeout: 15_000, maxBuffer: 512 * 1024 }, (err, stdout) => {
+  execFile(resolveAgyBin(), ["models"], { timeout: 45_000, maxBuffer: 512 * 1024 }, (err, stdout) => {
     if (err || !stdout) return;
-    const parsed = [];
-    for (const line of String(stdout).split("\n")) {
-      const clean = line.replace(/\r/g, "").trim();
-      const m = /^([a-z0-9._-]+)\s{2,}(.+)$/i.exec(clean);
-      if (m) parsed.push({ id: m[1].trim(), label: m[2].trim() });
-    }
+    const parsed = parseAgyModelsOutput(stdout);
     if (parsed.length >= 3) {
-      cachedModels = [...parsed, { id: "flash", label: "flash (Alias)" }, { id: "pro", label: "pro (Alias)" }, { id: "flash_lite", label: "flash_lite (Alias)" }];
+      cachedModels = parsed;
     }
   });
 }
