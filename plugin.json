@@ -1,0 +1,13 @@
+{
+  "name": "lan-mobile-bridge",
+  "displayName": "LAN Mobile Bridge",
+  "version": "0.2.0",
+  "description": "Intranet mobile web console for viewing Antigravity Desktop conversations, transcripts, artifacts, and sending follow-up messages via Sidecar.",
+  "logo": "assets/logo.svg",
+  "author": "zhanglipeng",
+  "suggestedPrompts": [
+    "查看局域网手机端控制台的访问地址和当前认证方式",
+    "检查 LAN Mobile Bridge Sidecar 运行状态",
+    "切换 LAN Mobile Bridge 的认证模式（无认证 / 6位验证码 / Token）"
+  ]
+}
